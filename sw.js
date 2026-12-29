@@ -55,7 +55,7 @@ const ASSETS = [
   "js/views/progress.js",
   "js/views/today.js",
   "js/views/workout.js",
-  "manifest.webmanifest",
+  "manifest.json",
   "styles.css"
 ];
 /* ASSETS:END */
