@@ -1,6 +1,7 @@
 // Storage layer entry point.
 //
-// createStore() returns a SupabaseStore when config.js has a URL and key, otherwise
+// createStore() returns an OfflineStore (SupabaseStore behind a copy of the data kept on the
+// phone, see store-offline.js) when config.js has a URL and key, otherwise
 // a LocalStore backed by localStorage. Opening the app with ?local=1 forces LocalStore
 // for that browser tab (?local=0 undoes it). Both implement the same async interface and
 // return the same shapes, so the UI never knows which one it is talking to.
@@ -16,26 +17,48 @@
 //   Workout   { id, user_id, date: "YYYY-MM-DD", notes, tags: string[] (see WORKOUT_TAGS), partner_id, created_at,
 //               user: { id, name }, partner: { id, name } | null, sets: Set[] (sorted by set_order) }
 //   Session   { date, workout_id, sets: Set[] }   (one workout's sets for one exercise)
+//   Routine   { id, user_id, name, tags: string[], items: RoutineItem[], created_at, updated_at,
+//               user: { id, name } }
+//   RoutineItem { exercise_id, sets: [{ weight_lb, reps, duration_sec, distance_mi }] }
+//             (null = left blank. exercise_id may point at an exercise that is gone: skip it)
+//   ExerciseSetting { exercise_id, note, updated_at }   (one person's machine settings)
 //
-// Interface (every method returns a Promise)
+// Client ids: every create method takes an optional `id` (a uuid from newId()) that becomes the
+// row's id. Creating a row whose id already exists changes nothing and returns the stored row,
+// so a create can safely be sent twice. Everything marked [replay] can be sent twice as well.
+//
+// Interface (every method returns a Promise; W = writes)
 //   mode                                         "local" | "supabase"
 //   checkSchema()                                -> { ok: boolean } (false: schema.sql must be re-run)
 //   getUsers()                                   -> User[] sorted by name
-//   createUser(name)                             -> User
+//   createUser(name, {id?})                    W -> User
 //   getExercises()                               -> Exercise[] sorted by name, equipment
-//   createExercise({name, equipment, muscle_group, muscles, kind, created_by}) -> Exercise
+//   createExercise({id?, name, equipment, muscle_group, muscles, kind, created_by}) W -> Exercise
+//   updateExercise(id, patch)                  W -> Exercise [replay]; patch: {name?, equipment?, muscle_group?, muscles?}.
+//                                                   Name + equipment taken: rejects with err.code "duplicate-exercise"
+//   countExerciseSets(id)                        -> number (everyone's logged sets of it)
+//   mergeExercises(fromId, intoId)             W -> { moved: number } [replay]; moves every set, routine
+//                                                   entry and machine note to intoId, then deletes fromId.
+//                                                   Both must have the same kind. fromId already gone: moved 0
 //   getWorkouts({userId?, limit?})               -> Workout[] newest first
 //   getWorkoutByDate(userId, date)               -> Workout | null
-//   createWorkout({user_id, date, notes, tags, partner_id}) -> Workout
-//   updateWorkout(id, patch)                     -> Workout (without user and sets);
+//   createWorkout({id?, user_id, date, notes, tags, partner_id}) W -> Workout
+//   updateWorkout(id, patch)                   W -> Workout (without user and sets);
 //                                                   patch: {notes?, date?, tags?, partner_id?}
-//   deleteWorkout(id)                            -> void (sets cascade)
-//   addSet({workout_id, exercise_id, set_order, reps, weight_lb, duration_sec, distance_mi, notes}) -> Set
-//   updateSet(id, patch)                         -> Set
-//   deleteSet(id)                                -> void
+//   deleteWorkout(id)                          W -> void (sets cascade)
+//   addSet({id?, workout_id, exercise_id, set_order, reps, weight_lb, duration_sec, distance_mi, notes}) W -> Set
+//   updateSet(id, patch)                       W -> Set
+//   deleteSet(id)                              W -> void
 //   getLastSetsForExercise(userId, exerciseId, beforeDate) -> Session | null
 //   getExerciseHistory(userId, exerciseId)       -> Session[] oldest first
 //   getRecentActivity(limit)                     -> Workout[] newest first, all users
+//   getExerciseSettings(userId)                  -> ExerciseSetting[] (only the ones with a note)
+//   setExerciseSetting(userId, exerciseId, note) W -> ExerciseSetting [replay]; "" clears the note
+//   getRoutines({userId?})                       -> Routine[] sorted by name
+//   saveRoutine({id?, user_id, name, tags, items}) W -> Routine [replay]; creates it, or replaces the one with that id
+//   deleteRoutine(id)                          W -> void [replay]
+//   exportAll()                                  -> { users, exercises, workouts, sets, routines, exercise_settings }
+//                                                   (every row of every table, as stored)
 
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "../config.js";
 import { MUSCLES } from "./exercises-seed.js";
@@ -60,6 +83,20 @@ export function workoutHasContent(w) {
   return Boolean(w && ((w.sets && w.sets.length) || (w.notes || "").trim() || (w.tags && w.tags.length)));
 }
 
+/** A new random uuid, for the optional `id` of the create methods. */
+export function newId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  // Fallback for non-secure contexts (e.g. http://192.168.x.x on a phone).
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function hasSupabaseConfig() {
   return Boolean(String(SUPABASE_URL || "").trim() && String(SUPABASE_ANON_KEY || "").trim());
 }
@@ -78,13 +115,51 @@ export function isLocalForced() {
   }
 }
 
+const DIRECT_FLAG = "workout-tracker:force-direct";
+
+/**
+ * ?direct=1 talks to Supabase with no offline layer in between, for this browser tab
+ * (?direct=0 undoes it). Only useful when hunting a sync problem.
+ */
+export function isDirectForced() {
+  try {
+    const param = new URLSearchParams(globalThis.location?.search || "").get("direct");
+    if (param === "1") sessionStorage.setItem(DIRECT_FLAG, "1");
+    else if (param === "0") sessionStorage.removeItem(DIRECT_FLAG);
+    return param === "1" || sessionStorage.getItem(DIRECT_FLAG) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export async function createStore() {
   if (hasSupabaseConfig() && !isLocalForced()) {
-    const { SupabaseStore } = await import("./store-supabase.js");
-    return new SupabaseStore(SUPABASE_URL.trim(), SUPABASE_ANON_KEY.trim());
+    if (isDirectForced()) {
+      const { SupabaseStore } = await import("./store-supabase.js");
+      return new SupabaseStore(SUPABASE_URL.trim(), SUPABASE_ANON_KEY.trim());
+    }
+    // The usual case: Supabase behind a copy kept on the phone, so the gym's signal doesn't matter.
+    const { createOfflineStore } = await import("./store-offline.js");
+    return createOfflineStore(SUPABASE_URL.trim(), SUPABASE_ANON_KEY.trim()).init();
+  }
+  if (isLocalForced() && practiceSync()) {
+    // ?local=1&sync=1: the offline layer in front of the local data, to try it safely.
+    const { createPracticeStore } = await import("./store-offline.js");
+    return createPracticeStore().init();
   }
   const { LocalStore } = await import("./store-local.js");
   return new LocalStore();
+}
+
+function practiceSync() {
+  try {
+    const param = new URLSearchParams(globalThis.location?.search || "").get("sync");
+    if (param === "1") sessionStorage.setItem("workout-tracker:practice-sync", "1");
+    else if (param === "0") sessionStorage.removeItem("workout-tracker:practice-sync");
+    return sessionStorage.getItem("workout-tracker:practice-sync") === "1";
+  } catch {
+    return false;
+  }
 }
 
 // ---- Shared helpers used by both adapters -------------------------------------------
@@ -99,6 +174,46 @@ export function normalizeSet(s) {
     duration_sec: s.duration_sec == null ? null : Number(s.duration_sec),
     distance_mi: s.distance_mi == null ? null : Number(s.distance_mi),
   };
+}
+
+/** The error for a name + equipment that is taken. The UI offers a merge when it sees the code. */
+export function duplicateExerciseError(name, equipment) {
+  const err = new Error(`"${name}" (${equipment}) already exists.`);
+  err.code = "duplicate-exercise";
+  return err;
+}
+
+const SET_VALUES = ["weight_lb", "reps", "duration_sec", "distance_mi"];
+
+/** A routine's items with only the known fields; anything unusable is dropped. */
+export function cleanRoutineItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((it) => it && typeof it.exercise_id === "string" && Array.isArray(it.sets) && it.sets.length)
+    .map((it) => ({
+      exercise_id: it.exercise_id,
+      sets: it.sets.map((s) => Object.fromEntries(SET_VALUES.map((k) => [k, s?.[k] == null || !Number.isFinite(Number(s[k])) ? null : Number(s[k])]))),
+    }));
+}
+
+export function normalizeRoutine(r) {
+  return r && { ...r, tags: cleanTags(r.tags), items: cleanRoutineItems(r.items), user: r.user || null };
+}
+
+/** Routine items with one exercise replaced by another; if both are there, their sets are joined. */
+export function repointItems(items, fromId, intoId) {
+  const out = [];
+  for (const it of items) {
+    const exercise_id = it.exercise_id === fromId ? intoId : it.exercise_id;
+    const there = out.find((x) => x.exercise_id === exercise_id);
+    if (there) there.sets = [...there.sets, ...it.sets];
+    else out.push({ ...it, exercise_id });
+  }
+  return out;
+}
+
+export function byName(a, b) {
+  return a.name.localeCompare(b.name);
 }
 
 export function normalizeWorkout(w) {

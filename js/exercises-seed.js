@@ -55,14 +55,16 @@ let seedByKey = null;
 
 /**
  * Primary and secondary muscles for any exercise row. Seed exercises use the curated
- * lists below; custom exercises use their stored `muscles` (all treated as primary).
+ * lists below, unless someone edited their muscles; everything else uses its stored
+ * `muscles` (all treated as primary).
  */
 export function musclesFor(ex) {
   if (!ex) return { primary: [], secondary: [] };
   if (!seedByKey) seedByKey = new Map(EXERCISE_SEED.map((e) => [exerciseKey(e), e]));
-  const seed = seedByKey.get(exerciseKey(ex));
-  if (seed) return { primary: [...seed.primary], secondary: [...seed.secondary] };
   const own = Array.isArray(ex.muscles) ? ex.muscles.filter((m) => MUSCLES.includes(m)) : [];
+  const seed = seedByKey.get(exerciseKey(ex));
+  const edited = own.length > 0 && seed && [...own].sort().join() !== [...seed.primary].sort().join();
+  if (seed && !edited) return { primary: [...seed.primary], secondary: [...seed.secondary] };
   return { primary: own, secondary: [] };
 }
 

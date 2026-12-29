@@ -1,9 +1,13 @@
-// One-off build step: download free-exercise-db and write js/exercise-info.js.
+// One-off build step: download free-exercise-db and write two files:
+//   js/exercise-info.js     photos and instructions for the starter exercises
+//   js/exercise-library.js  name, equipment and muscles of every strength exercise, for the
+//                           picker's "From the library" section and for muscle suggestions
 //
-//   node tools/build-exercise-info.mjs
+//   node tools/build-exercise-info.mjs             both files
+//   node tools/build-exercise-info.mjs --library   only the library
 //
 // free-exercise-db (https://github.com/yuhonas/free-exercise-db) is public domain
-// (Unlicense). We don't load its 876-entry JSON at runtime; this script picks the
+// (Unlicense). We don't load its whole JSON at runtime; this script picks the
 // entries that match our seed exercises (hand-curated MAP below) and writes a small
 // module with two step photos, the written instructions and the muscles for each.
 //
@@ -15,6 +19,7 @@ import { EXERCISE_SEED, exerciseKey, MUSCLES } from "../js/exercises-seed.js";
 
 const SOURCE_URL = "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/dist/exercises.json";
 const OUT = fileURLToPath(new URL("../js/exercise-info.js", import.meta.url));
+const LIBRARY_OUT = fileURLToPath(new URL("../js/exercise-library.js", import.meta.url));
 
 // Our seed exercise (name|equipment) -> free-exercise-db `name`.
 // Matched by hand: same movement, same equipment where the database has it.
@@ -152,6 +157,118 @@ export const IMAGE_BASE = "https://raw.githubusercontent.com/yuhonas/free-exerci
 
 export const EXERCISE_INFO = `;
 
-await writeFile(OUT, `${header}${JSON.stringify(info, null, 2)};\n`, "utf8");
-console.log(`Wrote ${Object.keys(info).length} of ${EXERCISE_SEED.length} seed exercises to js/exercise-info.js`);
+const libraryOnly = process.argv.includes("--library");
+if (!libraryOnly) await writeFile(OUT, `${header}${JSON.stringify(info, null, 2)};\n`, "utf8");
+if (!libraryOnly) console.log(`Wrote ${Object.keys(info).length} of ${EXERCISE_SEED.length} seed exercises to js/exercise-info.js`);
 if (unmatched.length) console.log(`No match for:\n  ${unmatched.join("\n  ")}`);
+
+// ---- js/exercise-library.js -----------------------------------------------------------------
+
+// Stretches and foam rolling aren't logged as sets, and cardio has its own short list.
+const SKIP_CATEGORIES = new Set(["stretching", "cardio"]);
+const SKIP_EQUIPMENT = new Set(["foam roll"]);
+
+const EQUIPMENT_MAP = {
+  barbell: "barbell",
+  "e-z curl bar": "barbell",
+  dumbbell: "dumbbell",
+  machine: "machine",
+  cable: "cable",
+  "body only": "bodyweight",
+  kettlebells: "kettlebell",
+  bands: "band",
+};
+
+/** Our equipment value. The database files Smith machines under "machine" and many bodyweight moves under "other". */
+function equipmentOf(entry) {
+  const name = entry.name.toLowerCase();
+  if (/\bsmith\b/.test(name)) return "smith";
+  if (/^bodyweight\b/.test(name)) return "bodyweight";
+  const mapped = EQUIPMENT_MAP[entry.equipment];
+  if (mapped) return mapped;
+  if (/\btrap bar\b|\baxle\b/.test(name)) return "barbell";
+  if (/\bband\b/.test(name)) return "band";
+  if (/sled|ball/.test(name)) return "other";
+  if (/\b(dips?|pull[- ]?ups?|chin([- ]ups?)?|chins|push-up|muscle up|inverted row|bodyweight|hyperextensions|jump|hops?|raise on parallel bars)\b/.test(name)) return "bodyweight";
+  return "other";
+}
+
+const GROUP_OF = {
+  chest: "chest",
+  lats: "back",
+  "middle back": "back",
+  "lower back": "back",
+  traps: "back",
+  shoulders: "shoulders",
+  biceps: "arms",
+  triceps: "arms",
+  forearms: "arms",
+  abs: "core",
+  obliques: "core",
+  glutes: "legs",
+  quads: "legs",
+  hamstrings: "legs",
+  adductors: "legs",
+  calves: "legs",
+};
+
+// The database names one main muscle per exercise. These bring its big families in line with
+// how the starter exercises are tagged: [name pattern, only if this muscle is listed, result].
+const REFINE = [
+  [/oblique|side bend|twist|russian|side (plank|bridge)|wood ?chop|heel touch|windmill/i, "abs", ["obliques", "abs"]],
+  [/upright row/i, null, ["shoulders", "traps"]],
+  [/rear[- ]delt|rear lateral|reverse fly|bent-over .*lateral/i, "shoulders", ["shoulders", "middle back"]],
+  [/\brows?\b/i, "middle back", ["middle back", "lats"]],
+  [/\brows?\b/i, "lats", ["lats", "middle back"]],
+  [/squat|lunge|leg press|step-?ups?\b/i, "quads", ["quads", "glutes"]],
+  [/deadlift|good morning|stiff/i, "hamstrings", ["hamstrings", "glutes"]],
+  [/deadlift/i, "lower back", ["hamstrings", "glutes", "lower back"]],
+  [/incline.*(press|bench)/i, "chest", ["chest", "shoulders"]],
+  [/\bdips?\b/i, "chest", ["chest", "triceps"]],
+  [/hammer|reverse .*curl/i, "biceps", ["biceps", "forearms"]],
+];
+function refine(name, muscles) {
+  const hit = REFINE.find(([pattern, muscle]) => pattern.test(name) && (!muscle || muscles.includes(muscle)));
+  return hit ? hit[2] : muscles;
+}
+
+const seedFor = new Map();
+for (const seed of EXERCISE_SEED) if (MAP[exerciseKey(seed)]) seedFor.set(MAP[exerciseKey(seed)], seed);
+
+const rows = [];
+for (const entry of db) {
+  if (SKIP_CATEGORIES.has(entry.category) || SKIP_EQUIPMENT.has(entry.equipment) || entry.name.length > 60) continue;
+  // Entries behind a starter exercise use our own hand-checked equipment and muscles, and
+  // carry that exercise's key so the app knows they are the same thing.
+  const seed = seedFor.get(entry.name);
+  const muscles = seed ? seed.primary : refine(entry.name, regions(entry.primaryMuscles));
+  if (!muscles.length) continue;
+  const row = [entry.name, seed ? seed.equipment : equipmentOf(entry), seed ? seed.muscle_group : GROUP_OF[muscles[0]], muscles.join(",")];
+  if (seed) row.push(exerciseKey(seed));
+  rows.push(row);
+}
+rows.sort((a, b) => a[0].localeCompare(b[0], "en"));
+
+const libraryHeader = `// Generated by tools/build-exercise-info.mjs. Do not edit by hand; re-run the script.
+//
+// Names, equipment and main muscles from free-exercise-db by yuhonas
+// (https://github.com/yuhonas/free-exercise-db), released into the public domain (Unlicense).
+// Equipment and muscles are mapped to this app's own values (see js/exercises-seed.js).
+// Row: name, equipment, muscle group, muscles, and the key of the starter exercise that is
+// the same movement, if there is one.
+
+const ROWS = [
+`;
+const libraryFooter = `];
+
+export const EXERCISE_LIBRARY = ROWS.map(([name, equipment, muscle_group, muscles, seed]) => ({
+  name,
+  equipment,
+  muscle_group,
+  muscles: muscles.split(","),
+  seed: seed || null,
+}));
+`;
+const library = libraryHeader + rows.map((r) => `  ${JSON.stringify(r)},\n`).join("") + libraryFooter;
+await writeFile(LIBRARY_OUT, library, "utf8");
+console.log(`Wrote ${rows.length} exercises to js/exercise-library.js (${Math.round(library.length / 1024)} KB)`);

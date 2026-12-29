@@ -6,8 +6,16 @@
 // Custom exercises have no entry there; the sheet then shows the map and links only.
 
 import { bodyMap } from "./bodymap.js";
+import { editExercise, mergeExercise } from "./exercise-edit.js";
 import { exerciseKey, musclesFor } from "./exercises-seed.js";
+import { loadMachineNotes, machineNote } from "./machine-notes.js";
 import { equipBadge, h, icon, isBackdropClick } from "./ui.js";
+
+// The app's context (store, state, rerender). The sheet opens from places that don't have it.
+let app = null;
+export function connectDetail(ctx) {
+  app = ctx;
+}
 
 let infoModule = null;
 function loadInfo() {
@@ -52,8 +60,12 @@ function muscleBadges(list, kind) {
   return list.map((m) => h("span", { class: `badge muscle${kind === "secondary" ? " secondary" : ""}`, text: m }));
 }
 
-/** Open the detail sheet for an exercise row ({ name, equipment, muscles? }). */
-export async function openExerciseDetail(ex) {
+/**
+ * Open the detail sheet for an exercise row ({ id, name, equipment, muscles? }).
+ * `onChange` runs after it was edited, merged or given a machine note; by default the
+ * current view is drawn again.
+ */
+export async function openExerciseDetail(ex, { onChange = () => app?.rerender() } = {}) {
   if (!ex) return;
   let info = null;
   let base = "";
@@ -64,6 +76,51 @@ export async function openExerciseDetail(ex) {
   } catch (err) {
     console.warn("Could not load exercise info", err);
   }
+
+  // Rows without an id or a signed-in person can only be looked at.
+  const canEdit = Boolean(app?.state.me && ex.id);
+  const settings = canEdit ? h("section", { hidden: true }) : null;
+  if (canEdit) {
+    // Filled in when it arrives, so a slow connection doesn't hold up the sheet.
+    loadMachineNotes(app).then((notes) => {
+      if (!notes) return;
+      settings.append(
+        h("h3", { class: "section-title detail-section-title", text: "Your machine settings" }),
+        machineNote(app, notes, ex, { onSaved: onChange }),
+      );
+      settings.hidden = false;
+    });
+  }
+  const manage = canEdit
+    ? h(
+        "div",
+        { class: "video-links" },
+        h("button", {
+          type: "button",
+          class: "btn",
+          text: "Edit",
+          "aria-label": `Edit ${ex.name}`,
+          onclick: async () => {
+            const done = await editExercise(app, ex);
+            if (!done) return;
+            dlg.close();
+            onChange();
+            openExerciseDetail(done.exercise || done.merged, { onChange });
+          },
+        }),
+        h("button", {
+          type: "button",
+          class: "btn",
+          text: "Merge into…",
+          "aria-label": `Merge ${ex.name} into another exercise`,
+          onclick: async () => {
+            if (!(await mergeExercise(app, ex))) return;
+            dlg.close();
+            onChange();
+          },
+        }),
+      )
+    : null;
 
   const { primary, secondary } = musclesFor(ex);
 
@@ -138,10 +195,12 @@ export async function openExerciseDetail(ex) {
       h("button", { type: "button", class: "icon-btn", "aria-label": "Close", onclick: () => dlg.close() }, icon("close")),
     ),
     h("div", { class: "detail-badges" }, equipBadge(ex.equipment)),
+    settings,
     photos,
     h("div", { class: "detail-muscles" }, bodyMap({ primary, secondary, size: "md", captions: true }), legend),
     steps,
     links,
+    manage,
     credit,
   );
   dlg.addEventListener("click", (e) => {

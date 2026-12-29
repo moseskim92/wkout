@@ -8,6 +8,12 @@
     <meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)" />
     <meta name="description" content="A tiny workout log for a group of friends." />
     <title>Workout Log</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Workout" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232550d8'/%3E%3Cpath d='M6 13h3v6H6zm17 0h3v6h-3zM9 11h3v10H9zm11 0h3v10h-3zM12 15h8v2h-8z' fill='white'/%3E%3C/svg%3E" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -26,10 +32,12 @@
         </svg>
         <span>Workout Log</span>
       </h1>
-      <button id="switch-user" class="chip user-chip" type="button" hidden title="Switch user">
-        <span class="who-name"></span><span class="muted" aria-hidden="true"> ▾</span>
-        <span class="sr-only">(switch user)</span>
-      </button>
+      <div id="topbar-end" class="topbar-end">
+        <button id="switch-user" class="chip user-chip" type="button" hidden title="Menu" aria-haspopup="dialog">
+          <span class="who-name"></span><span class="muted" aria-hidden="true"> ▾</span>
+          <span class="sr-only">(menu)</span>
+        </button>
+      </div>
     </header>
 
     <main class="container">

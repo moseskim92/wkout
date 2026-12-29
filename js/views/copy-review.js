@@ -15,7 +15,8 @@ export async function render(root, ctx) {
   if (!review) return ctx.go("copy");
   const { workout: source } = review;
   const me = state.me;
-  const own = source.user_id === me.id;
+  const routine = source.routine || null; // the name, when this is a routine (it has no date)
+  const own = !routine && source.user_id === me.id;
   const name = source.user?.name || "Someone";
 
   // Choices live in state.review, so a refetch or coming back to the app keeps them.
@@ -23,7 +24,7 @@ export async function render(root, ctx) {
   review.off ??= new Set(); // excluded exercise ids
   review.delta ??= {}; // exercise id -> lb
   review.date ??= todayISO();
-  review.partner ??= !own && source.date === todayISO();
+  review.partner ??= !own && !routine && source.date === todayISO();
 
   const groups = groupByExercise(source.sets).filter((g) => g.exercise);
   const [target, ...histories] = await Promise.all([
@@ -42,7 +43,7 @@ export async function render(root, ctx) {
 
   const dayText = review.date === todayISO() ? "today" : fmtDate(review.date, { weekday: true });
   const header = screenHeader({
-    title: own ? `Repeat ${dayName(source.tags)}` : `Copy ${name}'s ${dayName(source.tags)}`,
+    title: routine || (own ? `Repeat ${dayName(source.tags)}` : `Copy ${name}'s ${dayName(source.tags)}`),
     backLabel: "Back",
     onBack: () => ctx.go(review.back),
   });
@@ -56,12 +57,12 @@ export async function render(root, ctx) {
       ]
     : [
         { value: "mine", label: "My last" },
-        { value: "source", label: `${name}'s` },
+        { value: "source", label: routine ? "As saved" : `${name}'s` },
         { value: "blank", label: "Blank" },
       ];
   const hints = {
     mine: "Filled from the last time you did each exercise.",
-    source: own ? `The weights you used on ${fmtDate(source.date)}. Change any here or later.` : `${name}'s exact weights. Change any here or later.`,
+    source: `${routine ? "The numbers saved in the routine" : own ? `The weights you used on ${fmtDate(source.date)}` : `${name}'s exact weights`}. Change any here or later.`,
     blank: "Sets and reps only. You fill in the weights.",
   };
 
@@ -149,12 +150,13 @@ export async function render(root, ctx) {
   }
 
   function reference(g, last) {
-    const theirs = `${name}: ${g.sets.map(fmtSet).join(", ")}`;
+    const whose = routine ? "the saved" : `${name}'s`;
+    const theirs = `${routine ? "Saved" : name}: ${g.sets.map((s) => chipText(s, isCardio(g.exercise))).join(", ")}`;
     const mine = last ? `You last: ${fmtSet(last.sets[0])} · ${fmtDate(last.date)}` : "New for you";
     if (own) return last && last.workout_id !== source.id ? mine : `From ${fmtDate(source.date, { weekday: true })}`;
     if (review.mode === "source") return mine;
     if (last) return theirs;
-    return review.mode === "mine" ? `New for you, so these are ${name}'s numbers.` : `New for you. ${theirs}`;
+    return review.mode === "mine" ? `New for you, so these are ${whose} numbers.` : `New for you. ${theirs}`;
   }
 
   async function copy() {
@@ -209,7 +211,7 @@ export async function render(root, ctx) {
       "div",
       { class: "card review-target" },
       h("label", { class: "field" }, h("span", { class: "field-label", text: "Copy to" }), dateInput),
-      own
+      own || routine
         ? null
         : h(
             "label",
@@ -225,5 +227,6 @@ export async function render(root, ctx) {
 
 function chipText(s, cardio) {
   if (cardio) return fmtCardio(s);
-  return s.weight_lb == null ? `—×${s.reps}` : s.weight_lb === 0 ? `${s.reps} reps` : `${fmtWeight(s.weight_lb)}×${s.reps}`;
+  const reps = s.reps ?? "—"; // routines can have blanks
+  return s.weight_lb == null ? `—×${reps}` : s.weight_lb === 0 ? `${reps} reps` : `${fmtWeight(s.weight_lb)}×${reps}`;
 }

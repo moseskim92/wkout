@@ -7,7 +7,8 @@
 -- Upgrading from an earlier version of this file? Just run the whole file again. The
 -- "Upgrades" section adds whatever is missing: exercises.muscles, exercises.kind,
 -- workouts.tags, workouts.partner_id, sets.duration_sec and sets.distance_mi, plus the
--- cardio equipment values. Nothing is deleted. Until you do, the app shows a message
+-- cardio equipment values; the tables exercise_settings and routines are created if they
+-- don't exist yet. Nothing is deleted. Until you do, the app shows a message
 -- asking for it. Publish the matching app version at about the same time: versions from
 -- before workouts.partner_id can't load workouts once that column exists.
 --
@@ -81,6 +82,29 @@ create table if not exists public.sets (
 create index if not exists sets_workout_idx on public.sets (workout_id);
 create index if not exists sets_exercise_idx on public.sets (exercise_id);
 
+-- One person's machine settings for one exercise, such as 'Seat 4, pin 7'.
+create table if not exists public.exercise_settings (
+  user_id      uuid not null references public.users (id) on delete cascade,
+  exercise_id  uuid not null references public.exercises (id) on delete cascade,
+  note         text not null default '',
+  updated_at   timestamptz not null default now(),
+  primary key (user_id, exercise_id)
+);
+create index if not exists exercise_settings_exercise_idx on public.exercise_settings (exercise_id);
+
+-- Named routines. items = [{ exercise_id, sets: [{ weight_lb, reps, duration_sec, distance_mi }] }].
+-- The exercise ids inside items are not foreign keys: the app skips exercises that are gone.
+create table if not exists public.routines (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null references public.users (id) on delete cascade,
+  name        text not null check (length(btrim(name)) between 1 and 60),
+  tags        text[] not null default '{}',
+  items       jsonb not null default '[]',
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create index if not exists routines_user_idx on public.routines (user_id);
+
 -- ---------------------------------------------------------------------------
 -- Upgrades (no-ops on a fresh install; bring an older install up to date)
 -- ---------------------------------------------------------------------------
@@ -127,13 +151,16 @@ alter table public.workouts add constraint workouts_tags_allowed check (tags <@ 
 
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete
-  on table public.users, public.exercises, public.workouts, public.sets
+  on table public.users, public.exercises, public.workouts, public.sets,
+           public.exercise_settings, public.routines
   to anon, authenticated;
 
 alter table public.users     enable row level security;
 alter table public.exercises enable row level security;
 alter table public.workouts  enable row level security;
 alter table public.sets      enable row level security;
+alter table public.exercise_settings enable row level security;
+alter table public.routines          enable row level security;
 
 -- users
 drop policy if exists "anon select users" on public.users;
@@ -174,6 +201,26 @@ create policy "anon select sets" on public.sets for select to anon, authenticate
 create policy "anon insert sets" on public.sets for insert to anon, authenticated with check (true);
 create policy "anon update sets" on public.sets for update to anon, authenticated using (true) with check (true);
 create policy "anon delete sets" on public.sets for delete to anon, authenticated using (true);
+
+-- exercise_settings
+drop policy if exists "anon select exercise_settings" on public.exercise_settings;
+drop policy if exists "anon insert exercise_settings" on public.exercise_settings;
+drop policy if exists "anon update exercise_settings" on public.exercise_settings;
+drop policy if exists "anon delete exercise_settings" on public.exercise_settings;
+create policy "anon select exercise_settings" on public.exercise_settings for select to anon, authenticated using (true);
+create policy "anon insert exercise_settings" on public.exercise_settings for insert to anon, authenticated with check (true);
+create policy "anon update exercise_settings" on public.exercise_settings for update to anon, authenticated using (true) with check (true);
+create policy "anon delete exercise_settings" on public.exercise_settings for delete to anon, authenticated using (true);
+
+-- routines
+drop policy if exists "anon select routines" on public.routines;
+drop policy if exists "anon insert routines" on public.routines;
+drop policy if exists "anon update routines" on public.routines;
+drop policy if exists "anon delete routines" on public.routines;
+create policy "anon select routines" on public.routines for select to anon, authenticated using (true);
+create policy "anon insert routines" on public.routines for insert to anon, authenticated with check (true);
+create policy "anon update routines" on public.routines for update to anon, authenticated using (true) with check (true);
+create policy "anon delete routines" on public.routines for delete to anon, authenticated using (true);
 
 -- ---------------------------------------------------------------------------
 -- Seed exercises (mirrors js/exercises-seed.js; muscles = each entry's `primary`).
@@ -247,5 +294,5 @@ on conflict ((lower(name)), equipment) do update
   set muscles = excluded.muscles
   where public.exercises.muscles = '{}';
 
--- Tell the API about the new columns right away.
+-- Tell the API about the new tables and columns right away.
 notify pgrst, 'reload schema';

@@ -4,28 +4,21 @@
 import { EXERCISE_SEED, exerciseKey, seedMuscles } from "./exercises-seed.js";
 import {
   byDateDesc,
+  byName,
   bySetOrder,
   cleanMuscles,
+  cleanRoutineItems,
   cleanTags,
+  duplicateExerciseError,
   groupSetsIntoSessions,
+  newId,
+  normalizeRoutine,
   normalizeSet,
   normalizeWorkout,
+  repointItems,
 } from "./store.js";
 
 const KEY = "workout-tracker:db:v1";
-
-function uuid() {
-  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  // Fallback for non-secure contexts (e.g. http://192.168.x.x on a phone).
-  const b = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(b);
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
 
 const now = () => new Date().toISOString();
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
@@ -33,7 +26,7 @@ const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 function seedRow(e, ts) {
   return {
-    id: uuid(),
+    id: newId(),
     name: e.name,
     equipment: e.equipment,
     muscle_group: e.muscle_group,
@@ -48,6 +41,9 @@ function seedRow(e, ts) {
  * Bring data saved by an older version up to the current shape, in place.
  * Additive only: exercises gain `muscles` and `kind`, workouts gain `tags`, and starter
  * exercises that didn't exist yet (the cardio ones) are added. Returns true if changed.
+ *
+ * `seeded` lists the starter exercises this device has had, so one that was renamed or merged
+ * into another doesn't come back.
  */
 function migrate(db) {
   let changed = false;
@@ -61,12 +57,22 @@ function migrate(db) {
       changed = true;
     }
   }
-  const have = new Set((db.exercises || []).map(exerciseKey));
+  const have = new Set([...(db.exercises || []).map(exerciseKey), ...(db.seeded || [])]);
   const missing = EXERCISE_SEED.filter((e) => !have.has(exerciseKey(e)));
   if (missing.length) {
     const ts = now();
     db.exercises = [...(db.exercises || []), ...missing.map((e) => seedRow(e, ts))];
     changed = true;
+  }
+  if (missing.length || !Array.isArray(db.seeded)) {
+    db.seeded = EXERCISE_SEED.map(exerciseKey);
+    changed = true;
+  }
+  for (const table of ["routines", "exercise_settings"]) {
+    if (!Array.isArray(db[table])) {
+      db[table] = [];
+      changed = true;
+    }
   }
   for (const w of db.workouts || []) {
     if (!Array.isArray(w.tags)) {
@@ -104,6 +110,9 @@ export class LocalStore {
         exercises: EXERCISE_SEED.map((e) => seedRow(e, ts)),
         workouts: [],
         sets: [],
+        routines: [],
+        exercise_settings: [],
+        seeded: EXERCISE_SEED.map(exerciseKey),
       };
       this._save(db);
     } else if (migrate(db)) {
@@ -143,14 +152,16 @@ export class LocalStore {
     return clone(db.users).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async createUser(name) {
+  async createUser(name, { id = null } = {}) {
     const clean = String(name || "").trim();
     if (!clean) throw new Error("Name can't be empty.");
     const db = this._load();
+    const before = id && db.users.find((u) => u.id === id);
+    if (before) return clone(before);
     if (db.users.some((u) => sameName(u.name, clean))) {
       throw new Error(`"${clean}" already exists. Pick it from the list instead.`);
     }
-    const user = { id: uuid(), name: clean, created_at: now() };
+    const user = { id: id || newId(), name: clean, created_at: now() };
     db.users.push(user);
     this._save(db);
     return clone(user);
@@ -165,15 +176,17 @@ export class LocalStore {
     );
   }
 
-  async createExercise({ name, equipment, muscle_group, muscles = [], kind = "strength", created_by = null }) {
+  async createExercise({ id = null, name, equipment, muscle_group, muscles = [], kind = "strength", created_by = null }) {
     const clean = String(name || "").trim();
     if (!clean) throw new Error("Exercise name can't be empty.");
     const db = this._load();
+    const before = id && db.exercises.find((e) => e.id === id);
+    if (before) return clone(before);
     if (db.exercises.some((e) => sameName(e.name, clean) && e.equipment === equipment)) {
-      throw new Error(`"${clean}" (${equipment}) already exists.`);
+      throw duplicateExerciseError(clean, equipment);
     }
     const ex = {
-      id: uuid(),
+      id: id || newId(),
       name: clean,
       equipment,
       muscle_group,
@@ -185,6 +198,56 @@ export class LocalStore {
     db.exercises.push(ex);
     this._save(db);
     return clone(ex);
+  }
+
+  async updateExercise(id, patch) {
+    const db = this._load();
+    const ex = db.exercises.find((e) => e.id === id);
+    if (!ex) throw new Error("Exercise not found.");
+    const name = patch.name === undefined ? ex.name : String(patch.name || "").trim();
+    if (!name) throw new Error("Exercise name can't be empty.");
+    const equipment = patch.equipment ?? ex.equipment;
+    if (db.exercises.some((e) => e.id !== id && sameName(e.name, name) && e.equipment === equipment)) {
+      throw duplicateExerciseError(name, equipment);
+    }
+    Object.assign(ex, { name, equipment });
+    if (patch.muscle_group !== undefined) ex.muscle_group = patch.muscle_group;
+    if (patch.muscles !== undefined) ex.muscles = cleanMuscles(patch.muscles);
+    this._save(db);
+    return clone(ex);
+  }
+
+  async countExerciseSets(id) {
+    return this._load().sets.filter((s) => s.exercise_id === id).length;
+  }
+
+  async mergeExercises(fromId, intoId) {
+    if (fromId === intoId) throw new Error("Pick a different exercise to merge into.");
+    const db = this._load();
+    const from = db.exercises.find((e) => e.id === fromId);
+    const into = db.exercises.find((e) => e.id === intoId);
+    if (!into) throw new Error("The exercise to merge into no longer exists.");
+    if (!from) return { moved: 0 }; // already merged
+    if ((from.kind === "cardio") !== (into.kind === "cardio")) throw new Error("Strength and cardio exercises can't be merged.");
+    let moved = 0;
+    for (const s of db.sets) {
+      if (s.exercise_id !== fromId) continue;
+      s.exercise_id = intoId;
+      moved += 1;
+    }
+    for (const r of db.routines) r.items = repointItems(r.items, fromId, intoId);
+    // A note someone already has on the kept exercise wins.
+    const settings = db.exercise_settings;
+    const hasNote = new Set(settings.filter((x) => x.exercise_id === intoId && x.note).map((x) => x.user_id));
+    const moving = settings.filter((x) => x.exercise_id === fromId && x.note && !hasNote.has(x.user_id));
+    const replaced = new Set(moving.map((x) => x.user_id));
+    db.exercise_settings = [
+      ...settings.filter((x) => x.exercise_id !== fromId && !(x.exercise_id === intoId && replaced.has(x.user_id))),
+      ...moving.map((x) => ({ ...x, exercise_id: intoId })),
+    ];
+    db.exercises = db.exercises.filter((e) => e.id !== fromId);
+    this._save(db);
+    return { moved };
   }
 
   // ---- workouts ----------------------------------------------------------------------
@@ -202,13 +265,15 @@ export class LocalStore {
     return w ? this._joinWorkout(db, w) : null;
   }
 
-  async createWorkout({ user_id, date, notes = null, tags = [], partner_id = null }) {
+  async createWorkout({ id = null, user_id, date, notes = null, tags = [], partner_id = null, created_at = null }) {
     const db = this._load();
+    const before = id && db.workouts.find((w) => w.id === id);
+    if (before) return this._joinWorkout(db, before);
     if (!db.users.some((u) => u.id === user_id)) throw new Error("Unknown user.");
     if (db.workouts.some((w) => w.user_id === user_id && w.date === date)) {
       throw new Error("A workout already exists for that date.");
     }
-    const w = { id: uuid(), user_id, date, notes, tags: cleanTags(tags), partner_id, created_at: now() };
+    const w = { id: id || newId(), user_id, date, notes, tags: cleanTags(tags), partner_id, created_at: created_at || now() };
     db.workouts.push(w);
     this._save(db);
     return this._joinWorkout(db, w);
@@ -236,13 +301,15 @@ export class LocalStore {
 
   // ---- sets --------------------------------------------------------------------------
 
-  async addSet({ workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, duration_sec = null, distance_mi = null, notes = null }) {
+  async addSet({ id = null, workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, duration_sec = null, distance_mi = null, notes = null, created_at = null }) {
     const db = this._load();
+    const before = id && db.sets.find((s) => s.id === id);
+    if (before) return normalizeSet(clone({ ...before, exercise: db.exercises.find((e) => e.id === before.exercise_id) || null }));
     if (!db.workouts.some((w) => w.id === workout_id)) throw new Error("Workout not found.");
     const ex = db.exercises.find((e) => e.id === exercise_id);
     if (!ex) throw new Error("Exercise not found.");
     const s = {
-      id: uuid(),
+      id: id || newId(),
       workout_id,
       exercise_id,
       set_order: Number(set_order) || 0,
@@ -251,7 +318,7 @@ export class LocalStore {
       duration_sec,
       distance_mi,
       notes,
-      created_at: now(),
+      created_at: created_at || now(),
     };
     db.sets.push(s);
     this._save(db);
@@ -305,5 +372,72 @@ export class LocalStore {
 
   async getRecentActivity(limit = 30) {
     return this.getWorkouts({ limit });
+  }
+
+  // ---- machine settings --------------------------------------------------------------
+
+  async getExerciseSettings(userId) {
+    return this._load()
+      .exercise_settings.filter((x) => x.user_id === userId && x.note)
+      .map(({ exercise_id, note, updated_at }) => ({ exercise_id, note, updated_at }));
+  }
+
+  async setExerciseSetting(userId, exerciseId, note) {
+    const db = this._load();
+    if (!db.exercises.some((e) => e.id === exerciseId)) throw new Error("Exercise not found.");
+    let row = db.exercise_settings.find((x) => x.user_id === userId && x.exercise_id === exerciseId);
+    if (!row) db.exercise_settings.push((row = { user_id: userId, exercise_id: exerciseId }));
+    Object.assign(row, { note: String(note || "").trim(), updated_at: now() });
+    this._save(db);
+    return { exercise_id: exerciseId, note: row.note, updated_at: row.updated_at };
+  }
+
+  // ---- routines ----------------------------------------------------------------------
+
+  _joinRoutine(db, r) {
+    const u = db.users.find((x) => x.id === r.user_id);
+    return normalizeRoutine(clone({ ...r, user: u ? { id: u.id, name: u.name } : null }));
+  }
+
+  async getRoutines({ userId } = {}) {
+    const db = this._load();
+    return db.routines
+      .filter((r) => !userId || r.user_id === userId)
+      .map((r) => this._joinRoutine(db, r))
+      .sort(byName);
+  }
+
+  async saveRoutine({ id = null, user_id, name, tags = [], items = [] }) {
+    const clean = String(name || "").trim();
+    if (!clean) throw new Error("Give the routine a name.");
+    const db = this._load();
+    if (!db.users.some((u) => u.id === user_id)) throw new Error("Unknown user.");
+    const ts = now();
+    let row = id && db.routines.find((r) => r.id === id);
+    if (!row) db.routines.push((row = { id: id || newId(), created_at: ts }));
+    Object.assign(row, { user_id, name: clean, tags: cleanTags(tags), items: cleanRoutineItems(items), updated_at: ts });
+    this._save(db);
+    return this._joinRoutine(db, row);
+  }
+
+  async deleteRoutine(id) {
+    const db = this._load();
+    db.routines = db.routines.filter((r) => r.id !== id);
+    this._save(db);
+  }
+
+  // ---- backup ------------------------------------------------------------------------
+
+  async exportAll() {
+    const { users, exercises, workouts, sets, routines, exercise_settings } = this._load();
+    // Rows saved by older versions may lack the newest columns; the database always has them.
+    return clone({
+      users,
+      exercises,
+      workouts: workouts.map((w) => ({ partner_id: null, ...w })),
+      sets: sets.map((s) => ({ duration_sec: null, distance_mi: null, ...s })),
+      routines,
+      exercise_settings,
+    });
   }
 }

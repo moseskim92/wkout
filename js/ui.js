@@ -44,6 +44,12 @@ export function toast(message, kind = "error") {
   el.textContent = message;
   el.dataset.kind = kind;
   el.hidden = false;
+  // As a popover it sits above open dialogs, which would otherwise cover it.
+  if (el.showPopover) {
+    el.popover = "manual";
+    if (el.matches(":popover-open")) el.hidePopover();
+    el.showPopover();
+  }
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.hidden = true), kind === "error" ? 6000 : 2500);
 }
@@ -256,6 +262,11 @@ const ICONS = {
   repeat: '<path d="M4 12a8 8 0 1 0 3-6.2"/><path d="M4 4v5h5"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  list: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
+  download: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+  sliders: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/>',
+  trend: '<path d="M4 17l6-6 4 4 6-8"/><path d="M15 7h5v5"/>',
   photo: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-8 8"/>',
 };
 

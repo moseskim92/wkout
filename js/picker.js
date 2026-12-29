@@ -1,22 +1,32 @@
 // Searchable exercise picker (modal dialog) with an inline "New exercise" form.
+// When the search finds little, matching entries of the bundled exercise library are offered too.
 // Resolves to the chosen/created exercise, or null when dismissed.
 
-import { bodyMap } from "./bodymap.js";
 import { openExerciseDetail } from "./detail.js";
 import { isCardio } from "./cardio.js";
-import { CARDIO_EQUIPMENT, EQUIPMENT, MUSCLE_GROUPS, MUSCLES, musclesFor } from "./exercises-seed.js";
+import { exerciseForm } from "./exercise-form.js";
+import { CARDIO_EQUIPMENT, EQUIPMENT, MUSCLE_GROUPS, musclesFor } from "./exercises-seed.js";
+import { findDuplicates, matchesSearch, searchLibrary } from "./muscle-suggest.js";
 import { segmented } from "./parts.js";
-import { cap, equipBadge, h, icon, isBackdropClick, showError } from "./ui.js";
+import { equipBadge, h, icon, isBackdropClick, showError } from "./ui.js";
 
 const KINDS = [
   { value: "strength", label: "Strength" },
   { value: "cardio", label: "Cardio" },
 ];
 
+const FEW = 5; // with fewer matches than this, the library is shown as well
+const MAX_LIBRARY = 15;
+
 export function pickExercise(ctx) {
   const { store, state } = ctx;
   return new Promise((resolve) => {
     let chosen = null;
+    let edited = false; // an exercise was edited or merged from its how-to sheet
+    const choose = (ex) => {
+      chosen = ex;
+      dlg.close();
+    };
     const filters = { q: "", equipment: null, muscle: null };
     let kind = "strength";
     const equipmentFor = () => (kind === "cardio" ? CARDIO_EQUIPMENT : EQUIPMENT);
@@ -60,45 +70,28 @@ export function pickExercise(ctx) {
     };
 
     // ---- new exercise form ----
-    const nameIn = h("input", { type: "text", placeholder: "Exercise name", maxlength: 60, "aria-label": "Exercise name" });
-    const equipSel = h("select", { "aria-label": "Equipment" });
-    const muscleSel = h(
-      "select",
-      { "aria-label": "Muscle group" },
-      MUSCLE_GROUPS.map((m) => h("option", { value: m, text: cap(m) })),
-    );
-    // Muscles: chips and a tappable body map, kept in sync.
-    const picked = new Set();
-    const mapSlot = h("div", { class: "muscle-map" });
-    const muscleChips = h("div", { class: "chips", role: "group", "aria-label": "Muscles worked" });
-    const toggleMuscle = (m) => {
-      if (picked.has(m)) picked.delete(m);
-      else picked.add(m);
-      paintMuscles();
-    };
-    for (const m of MUSCLES) {
-      muscleChips.appendChild(
-        h("button", {
-          type: "button",
-          class: "chip",
-          dataset: { value: m },
-          "aria-pressed": "false",
-          text: m,
-          onclick: () => toggleMuscle(m),
-        }),
+    const form = exerciseForm({ exercises: () => state.exercises, onChange: () => paintNudge() });
+    // "You may already have this one", while typing.
+    const nudge = h("div", { class: "dup-nudge", role: "status", hidden: true });
+    let nudged = "";
+    function paintNudge() {
+      const found = findDuplicates(form.read().name, form.chosenEquipment(), state.exercises, kind).slice(0, 3);
+      const key = found.map((ex) => ex.id).join();
+      if (key === nudged) return; // unchanged: don't have it read out again
+      nudged = key;
+      nudge.hidden = !found.length;
+      nudge.replaceChildren(
+        h("p", { class: "small", text: "Already in the list. Is it one of these?" }),
+        ...found.map((ex) =>
+          h(
+            "div",
+            { class: "row gap" },
+            h("span", { class: "ex-label grow" }, h("span", { class: "ex-name", text: ex.name }), equipBadge(ex.equipment)),
+            h("button", { type: "button", class: "btn small", text: "Use this", "aria-label": `Use ${ex.name} (${ex.equipment})`, onclick: () => choose(ex) }),
+          ),
+        ),
       );
     }
-    function paintMuscles() {
-      for (const b of muscleChips.children) {
-        const on = picked.has(b.dataset.value);
-        b.classList.toggle("on", on);
-        b.setAttribute("aria-pressed", String(on));
-      }
-      mapSlot.replaceChildren(
-        bodyMap({ primary: [...picked], size: "md", onToggle: toggleMuscle, label: "Tap muscles to select them" }),
-      );
-    }
-    paintMuscles();
 
     const createBtn = h("button", { type: "submit", class: "btn primary", text: "Create & add" });
     const newTitle = h("h3", { class: "section-title" });
@@ -109,22 +102,17 @@ export function pickExercise(ctx) {
         hidden: true,
         onsubmit: async (e) => {
           e.preventDefault();
-          const name = nameIn.value.trim();
-          if (!name) return nameIn.focus();
+          const values = form.read();
+          if (!values.name) return form.nameIn.focus();
           createBtn.disabled = true;
           try {
-            const ex = await store.createExercise({
-              name,
-              equipment: equipSel.value,
-              muscle_group: kind === "cardio" ? "other" : muscleSel.value,
-              kind,
-              muscles: MUSCLES.filter((m) => picked.has(m)),
-              created_by: state.me?.id || null,
-            });
-            await ctx.refreshExercises();
-            chosen = ex;
-            dlg.close();
+            await create(values);
           } catch (err) {
+            if (err.code === "duplicate-exercise") {
+              await ctx.refreshExercises().catch(() => {}); // a friend may have just added it
+              paintNudge();
+              renderList();
+            }
             showError(err);
           } finally {
             createBtn.disabled = false;
@@ -132,23 +120,28 @@ export function pickExercise(ctx) {
         },
       },
       newTitle,
-      nameIn,
-      h("div", { class: "row gap" }, equipSel, muscleSel),
-      h("p", { class: "hint", text: "Same movement on different equipment = a separate exercise." }),
-      h("span", { class: "field-label", text: "Muscles worked (tap the map or the names)" }),
-      h("div", { class: "muscle-pick" }, mapSlot, muscleChips),
+      form.fields[0],
+      nudge,
+      ...form.fields.slice(1),
       createBtn,
     );
+    async function create(values) {
+      const ex = await store.createExercise({ ...values, kind, created_by: state.me?.id || null });
+      await ctx.refreshExercises();
+      choose(ex);
+    }
     const toggleNew = h("button", {
       type: "button",
       class: "btn ghost",
       onclick: () => {
         newForm.hidden = !newForm.hidden;
         if (!newForm.hidden) {
-          if (filters.q) nameIn.value = filters.q.replace(/\b\w/g, (c) => c.toUpperCase());
-          if (filters.equipment) equipSel.value = filters.equipment;
-          if (filters.muscle) muscleSel.value = filters.muscle;
-          nameIn.focus();
+          form.reset({
+            name: filters.q.trim().replace(/(^|[\s-])\w/g, (c) => c.toUpperCase()),
+            equipment: filters.equipment,
+            muscle_group: filters.muscle,
+          });
+          form.nameIn.focus();
           newForm.scrollIntoView({ block: "nearest" });
         }
       },
@@ -165,34 +158,74 @@ export function pickExercise(ctx) {
         chipRow(equipmentFor(), "equipment", "Filter by equipment"),
         ...(kind === "cardio" ? [] : [chipRow(MUSCLE_GROUPS, "muscle", "Filter by muscle group")]),
       );
-      equipSel.replaceChildren(...equipmentFor().map((e) => h("option", { value: e, text: cap(e) })));
-      muscleSel.hidden = kind === "cardio";
+      form.setKind(kind);
       toggleNew.textContent = kind === "cardio" ? "+ New cardio activity" : "+ New exercise";
       newTitle.textContent = kind === "cardio" ? "New cardio activity" : "New exercise";
       renderList();
     }
 
     const matches = (wanted) => {
-      const terms = filters.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
       return state.exercises.filter((ex) => {
         if (isCardio(ex) !== (wanted === "cardio")) return false;
         if (filters.equipment && ex.equipment !== filters.equipment) return false;
         if (filters.muscle && ex.muscle_group !== filters.muscle) return false;
-        const hay = `${ex.name} ${ex.equipment} ${ex.muscle_group} ${musclesFor(ex).primary.join(" ")}`.toLowerCase();
-        return terms.every((t) => hay.includes(t));
+        return matchesSearch(`${ex.name} ${ex.equipment} ${ex.muscle_group} ${musclesFor(ex).primary.join(" ")}`, filters.q);
       });
     };
 
+    /** Ready-made exercises that aren't in the list yet. One tap adds them, muscles included. */
+    function librarySection(shown) {
+      if (kind === "cardio" || shown >= FEW) return [];
+      const found = searchLibrary(filters.q, state.exercises, { equipment: filters.equipment, muscle_group: filters.muscle });
+      if (!found.length) return [];
+      return [
+        h("h3", { class: "section-title library-title", text: "From the library" }),
+        ...found.slice(0, MAX_LIBRARY).map((entry) =>
+          h(
+            "div",
+            { class: "picker-row" },
+            h(
+              "button",
+              { type: "button", class: "picker-item", "aria-label": `Add ${entry.name} (${entry.equipment}) from the library`, onclick: (e) => addFromLibrary(entry, e.currentTarget) },
+              h("span", { class: "ex-name", text: entry.name }),
+              equipBadge(entry.equipment),
+              h("span", { class: "muted small push", text: entry.muscles.join(", ") }),
+            ),
+          ),
+        ),
+        found.length > MAX_LIBRARY ? h("p", { class: "muted small pad", text: `${found.length - MAX_LIBRARY} more. Keep typing to narrow it down.` }) : "",
+      ];
+    }
+    async function addFromLibrary({ name, equipment, muscle_group, muscles }, button) {
+      button.disabled = true;
+      try {
+        await create({ name, equipment, muscle_group, muscles });
+      } catch (err) {
+        button.disabled = false;
+        if (err.code !== "duplicate-exercise") return showError(err);
+        // A friend added it since this list was loaded: use theirs.
+        await ctx.refreshExercises().catch(() => {});
+        const there = state.exercises.find((ex) => ex.name.toLowerCase() === name.toLowerCase() && ex.equipment === equipment);
+        if (there) choose(there);
+        else showError(err);
+      }
+    }
+
     function renderList() {
       const items = matches(kind);
+      const extra = librarySection(items.length);
       if (!items.length) {
         const other = KINDS.find((k) => k.value !== kind);
         const elsewhere = filters.q.trim() && !filters.equipment && !filters.muscle ? matches(other.value).length : 0;
         list.replaceChildren(
-          h("p", { class: "muted pad", text: `No matches. Create it with “${toggleNew.textContent}”.` }),
+          h("p", {
+            class: "muted pad",
+            text: extra.length ? "Not in your list yet. Add one from the library, or create your own." : `No matches. Create it with “${toggleNew.textContent}”.`,
+          }),
           elsewhere
             ? h("button", { type: "button", class: "btn small", text: `Look in ${other.label} (${elsewhere})`, onclick: () => setKind(other.value) })
             : "",
+          ...extra,
         );
         return;
       }
@@ -206,10 +239,7 @@ export function pickExercise(ctx) {
               {
                 type: "button",
                 class: "picker-item",
-                onclick: () => {
-                  chosen = ex;
-                  dlg.close();
-                },
+                onclick: () => choose(ex),
               },
               h("span", { class: "ex-name", text: ex.name }),
               equipBadge(ex.equipment),
@@ -222,12 +252,19 @@ export function pickExercise(ctx) {
                 class: "icon-btn picker-info",
                 "aria-label": `How to do ${ex.name} (${ex.equipment})`,
                 title: "How to do it",
-                onclick: () => openExerciseDetail(ex),
+                onclick: () =>
+                  openExerciseDetail(ex, {
+                    onChange: () => {
+                      edited = true;
+                      renderList();
+                    },
+                  }),
               },
               icon("info"),
             ),
           ),
         ),
+        ...extra,
       );
     }
 
@@ -258,6 +295,8 @@ export function pickExercise(ctx) {
     dlg.addEventListener("close", () => {
       dlg.remove();
       resolve(chosen);
+      // The view behind may show the old name; with a choice made it is about to be redrawn anyway.
+      if (edited && !chosen) ctx.rerender();
     });
 
     setKind("strength");

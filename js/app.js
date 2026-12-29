@@ -1,7 +1,10 @@
 // App shell: boot, "who are you?" screen, tab routing, refetch on focus.
 
+import { connectDetail } from "./detail.js";
 import { createStore, isLocalForced } from "./store.js";
+import { registerWorker, syncChip, watchSync } from "./sync.js";
 import { h, showError, toast, todayISO } from "./ui.js";
+import { openUserMenu } from "./user-menu.js";
 import * as todayView from "./views/today.js";
 import * as historyView from "./views/history.js";
 import * as progressView from "./views/progress.js";
@@ -28,6 +31,7 @@ const state = {
   me: null,
   users: [],
   exercises: [],
+  exercisesVersion: 0, // goes up when an exercise is edited or merged, so cached sets are refetched
   tab: "today", // the selected tab
   view: "today", // what is on screen: a tab, or one of SCREENS
   logDate: null, // the day the active workout shows (defaults to today)
@@ -76,27 +80,26 @@ const ctx = {
 // ---- boot -------------------------------------------------------------------------------
 
 async function boot() {
+  registerWorker();
   try {
     store = await createStore();
   } catch (err) {
-    showError(new Error(`Could not start the data layer: ${err.message}`));
-    $("view").replaceChildren(h("p", { class: "empty", text: "Could not load. Check the console and config.js." }));
-    return;
+    console.warn(err);
+    return showStartError(err);
   }
   $("mode-badge").hidden = store.mode !== "local";
+  $("topbar-end").prepend(syncChip());
+  watchSync(store, { onData: showFreshData });
 
   if (await schemaIsOutdated()) return showSchemaBlocker();
 
-  $("switch-user").addEventListener("click", () => showWhoScreen());
+  connectDetail(ctx);
+  $("switch-user").addEventListener("click", () => openUserMenu(ctx, { onSwitch: showWhoScreen }));
   for (const btn of document.querySelectorAll("#tabbar [data-tab]")) {
     btn.addEventListener("click", () => go(btn.dataset.tab));
   }
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible" || !state.me) return;
-    // Don't yank an input out from under someone mid-edit (e.g. after checking a text).
-    const active = document.activeElement;
-    if (active && $("view").contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
-    if (document.querySelector("dialog[open]")) return;
+    if (document.visibilityState !== "visible" || !state.me || isBusy()) return;
     renderView({ keepFrame: true });
   });
 
@@ -113,6 +116,35 @@ async function boot() {
   if (TABS[tab]) state.tab = tab;
   if (me) enterApp(me, readOpenWorkout());
   else showWhoScreen();
+}
+
+/** Don't yank an input out from under someone mid-edit (e.g. after checking a text). */
+function isBusy() {
+  const active = document.activeElement;
+  if (active && $("view").contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return true;
+  return Boolean(document.querySelector("dialog[open]"));
+}
+
+/** A sync brought in something new (a friend logged, an exercise was renamed): show it. */
+async function showFreshData() {
+  if (!state.me) return;
+  try {
+    [state.users, state.exercises] = await Promise.all([store.getUsers(), store.getExercises()]);
+  } catch {
+    return;
+  }
+  // Tabs only: a workout in progress is never redrawn under the person logging it.
+  if (TABS[state.view] && !isBusy()) renderView({ keepFrame: true });
+}
+
+/** The app can't start at all: no connection on a phone that has never loaded the data. */
+function showStartError(err) {
+  $("who").hidden = false;
+  $("who").replaceChildren(
+    h("h2", { text: "Can't load yet" }),
+    h("p", { text: err?.message || "Something went wrong while starting." }),
+    h("button", { type: "button", class: "btn primary block", text: "Try again", onclick: () => location.reload() }),
+  );
 }
 
 /** The date of the workout that was open before a reload (only if that was earlier today). */
@@ -146,7 +178,7 @@ function showSchemaBlocker() {
   $("who").hidden = false;
   $("who").replaceChildren(
     h("h2", { text: "Database update needed" }),
-    h("p", { text: "This version of the app needs new columns in the database. Nothing is lost, and it takes a minute:" }),
+    h("p", { text: "This version of the app needs a few additions to the database. Nothing is lost, and it takes a minute:" }),
     h(
       "ol",
       { class: "blocker-steps" },

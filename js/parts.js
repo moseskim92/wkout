@@ -5,6 +5,7 @@ import { bodyMap, combineMuscles } from "./bodymap.js";
 import { isCardio } from "./cardio.js";
 import { musclesFor } from "./exercises-seed.js";
 import { groupByExercise, topSet, trainingNow } from "./stats.js";
+import { syncChip } from "./sync.js";
 import {
   cap,
   confirmDialog,
@@ -29,6 +30,7 @@ export function screenHeader({ title, sub = null, backLabel, onBack, action = nu
     { class: "screen-head" },
     h("button", { type: "button", class: "icon-btn", "aria-label": backLabel, title: backLabel, onclick: onBack }, icon("back")),
     h("div", { class: "screen-title" }, h("h2", { text: title }), sub && h("p", { class: "screen-sub" }, sub)),
+    syncChip({ compact: true }),
     action,
   );
 }

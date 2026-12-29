@@ -181,3 +181,49 @@ export function overLastTime(currentSets, lastSets) {
   const reps = now.reps - then.reps;
   return `${reps} rep${reps === 1 ? "" : "s"} over last time`;
 }
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * What to try today, from the most recent earlier session of an exercise. The rule:
+ *   - Look at the sets done at that session's heaviest weight.
+ *   - At least two of them, all with the same reps: go up, by 5 lb (2.5 lb below 20 lb).
+ *   - Otherwise stay at that weight and aim for up to 2 more reps per set, but no more than
+ *     the best set had.
+ *   - No weight at all (bodyweight): one more rep on each set.
+ *
+ * Returns { weight_lb, reps, text } or null when there is nothing to go on. `reps` is the aim
+ * per set, or null to leave the reps alone.
+ */
+export function suggestNext(lastSets) {
+  const done = lifts(lastSets).filter((s) => Number(s.reps) > 0);
+  if (!done.length) return null;
+  const weight = Math.max(...done.map((s) => Number(s.weight_lb) || 0));
+  const top = done.filter((s) => (Number(s.weight_lb) || 0) === weight);
+  const reps = top.map((s) => Number(s.reps));
+  const best = Math.max(...reps);
+
+  if (weight === 0) {
+    const aim = reps.map((r) => r + 1);
+    const text =
+      aim.length > 1
+        ? `Last time: ${reps.join(", ")} reps. Try one more on each: ${aim.join(", ")}.`
+        : `Last time: ${reps[0]} ${reps[0] === 1 ? "rep" : "reps"}. Try ${aim[0]} today.`;
+    return { weight_lb: 0, reps: aim, text };
+  }
+  if (top.length === 1) {
+    return { weight_lb: weight, reps: [best], text: `Last time: only one set at ${weight} (${best} ${best === 1 ? "rep" : "reps"}). Stay at ${weight} and match it on every set.` };
+  }
+  if (reps.every((r) => r === best)) {
+    const next = round2(weight + (weight < 20 ? 2.5 : 5));
+    const sets = `${top.length === 2 ? "both" : `all ${top.length}`} ${top.length < done.length ? "top sets" : "sets"}`;
+    return { weight_lb: next, reps: null, text: `Last time: ${weight} × ${best} on ${sets}. Try ${next} today.` };
+  }
+  const aim = reps.map((r) => Math.min(best, r + 2));
+  const dropped = reps.every((r, i) => i === 0 || r <= reps[i - 1]);
+  return {
+    weight_lb: weight,
+    reps: aim,
+    text: `Last time reps ${dropped ? "dropped" : "varied"} (${reps.join(", ")}) at ${weight}. Stay at ${weight} and aim for ${aim.join(", ")}.`,
+  };
+}

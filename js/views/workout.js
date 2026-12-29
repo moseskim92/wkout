@@ -17,6 +17,7 @@ import {
 } from "../cardio.js";
 import { openExerciseDetail } from "../detail.js";
 import { musclesFor } from "../exercises-seed.js";
+import { forgetMachineNotes, loadMachineNotes, machineNote } from "../machine-notes.js";
 import { dayName, screenHeader } from "../parts.js";
 import { pickExercise } from "../picker.js";
 import {
@@ -29,8 +30,9 @@ import {
   removePlannedSet,
   updatePlan,
 } from "../plan.js";
+import { saveAsRoutine } from "../routines.js";
 import { cleanTags, WORKOUT_TAGS, workoutHasContent } from "../store.js";
-import { groupByExercise, isPR, overLastTime, trainingNow } from "../stats.js";
+import { groupByExercise, isPR, overLastTime, suggestNext, trainingNow } from "../stats.js";
 import {
   confirmDialog,
   exerciseLabel,
@@ -58,6 +60,7 @@ const expanded = new Map(); // `${day}|${exerciseId}` -> true/false when opened 
 const autoCreated = new Map(); // workouts created by logging a set: what to undo if it's un-checked
 let tagsOpen = false;
 let drawSeq = 0;
+let seenVersion; // state.exercisesVersion the cached sessions belong to
 let ticker = null;
 
 // All writes go through one queue so edits, checks and deletes apply in order.
@@ -70,6 +73,7 @@ function enqueue(fn) {
 
 export async function render(root, ctx) {
   priorCache.clear(); // opened or refocused: fetch fresh
+  forgetMachineNotes();
   tagsOpen = false;
   await draw(root, ctx);
 }
@@ -135,6 +139,10 @@ async function draw(root, ctx) {
   const date = state.logDate;
   const day = `${me.id}|${date}`;
   const seq = ++drawSeq;
+  if (seenVersion !== state.exercisesVersion) {
+    seenVersion = state.exercisesVersion; // an exercise was edited or merged
+    priorCache.clear();
+  }
 
   await chain; // let pending writes land before reading
   const workout = await store.getWorkoutByDate(me.id, date);
@@ -152,7 +160,7 @@ async function draw(root, ctx) {
   }
   const order = [...new Set([...(orders.get(day) || []), ...entries.keys()])].filter((id) => entries.has(id));
   const items = order.map((id) => entries.get(id));
-  const priors = await Promise.all(items.map((it) => loadPrior(store, me.id, it.id, date)));
+  const [notesByExercise, ...priors] = await Promise.all([loadMachineNotes(ctx), ...items.map((it) => loadPrior(store, me.id, it.id, date))]);
   if (!ctx.alive() || seq !== drawSeq) return;
   orders.set(day, order);
 
@@ -187,7 +195,7 @@ async function draw(root, ctx) {
     }
     return refresh();
   };
-  const view = { ctx, store, me, date, day, workout, refresh, act };
+  const view = { ctx, store, me, date, day, workout, notesByExercise, refresh, act };
 
   const tags = workout ? workout.tags : plan?.tags || [];
   const totalPlanned = plannedCount(plan);
@@ -301,6 +309,13 @@ async function draw(root, ctx) {
     }
   });
 
+  const saveRoutine = async () => {
+    document.activeElement?.blur?.();
+    await chain; // include a set that is still being saved
+    const now = await store.getWorkoutByDate(me.id, date).catch(() => workout);
+    saveAsRoutine(ctx, { workout: now, plan: loadPlan(me.id, date) });
+  };
+
   const rest = h("div", { class: "rest", role: "timer", hidden: true });
   root.replaceChildren(
     header,
@@ -324,6 +339,9 @@ async function draw(root, ctx) {
       : "",
     h("label", { class: "section-title", for: "workout-notes", text: "Workout notes" }),
     notes,
+    items.length
+      ? h("button", { type: "button", class: "btn save-routine", onclick: saveRoutine }, icon("list"), "Save as routine")
+      : "",
     h(
       "div",
       { class: "bottom-bar" },
@@ -442,6 +460,35 @@ function openCard(view, it, prior, isCurrent) {
   };
   paintResult();
 
+  // What to try today, going by last time. Tapping fills it in on the rows not done yet.
+  const hint = !cardio && last && it.planned.length ? suggestNext(last.sets) : null;
+  const hintPatch = (i) => {
+    const patch = {};
+    if (hint.weight_lb > 0) patch.weight_lb = hint.weight_lb;
+    if (hint.reps) patch.reps = hint.reps[Math.min(it.sets.length + i, hint.reps.length - 1)];
+    return patch;
+  };
+  let hintRow = null;
+  if (hint) {
+    const applied = it.planned.every((s, i) => Object.entries(hintPatch(i)).every(([k, v]) => s[k] === v));
+    const content = [icon("trend"), h("span", { class: "grow", text: hint.text })];
+    hintRow = applied
+      ? h("p", { class: "try-hint" }, content)
+      : h(
+          "button",
+          {
+            type: "button",
+            class: "try-hint",
+            onclick: () =>
+              act(() =>
+                updatePlan(me.id, date, (p) => it.planned.forEach((s, i) => patchPlannedSet(p, s.id, hintPatch(i)))),
+              ),
+          },
+          content,
+          h("strong", { text: "Use" }),
+        );
+  }
+
   const rows = [
     ...it.sets.map((set, i) => setRow(view, it, { set, index: i, logged: true, previous: last?.sets[i], onEdit: paintResult })),
     ...it.planned.map((set, i) => setRow(view, it, { set, index: it.sets.length + i, logged: false, previous: last?.sets[it.sets.length + i] })),
@@ -490,6 +537,8 @@ function openCard(view, it, prior, isCurrent) {
       h("button", { type: "button", class: "icon-btn collapse", "aria-label": `Collapse ${ex?.name || "exercise"}`, "aria-expanded": "true", onclick: () => toggleCard(view, it, false) }, icon("up")),
       h("p", { class: "last-time", text: last ? `Last time: ${last.sets.map(fmtSet).join(", ")} (${fmtDate(last.date)})` : "First time logging this one." }),
     ),
+    ex && view.notesByExercise ? machineNote(view.ctx, view.notesByExercise, ex) : null,
+    hintRow,
     h(
       "div",
       { class: "set-table" },

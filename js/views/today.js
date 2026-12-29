@@ -4,15 +4,20 @@
 import { isCardio } from "../cardio.js";
 import { dayName, exercisePreview, friendsTraining, navRow, trainingCard } from "../parts.js";
 import { loadPlan, plannedCount } from "../plan.js";
+import { manageRoutine, routineAsWorkout, startRoutine } from "../routines.js";
 import { groupByExercise, lifts, volume } from "../stats.js";
 import { WORKOUT_TAGS, workoutHasContent } from "../store.js";
-import { fmtDate, fmtInt, h, icon, parseISODate, partnerBadge, plural, tagClass, tagList, todayISO, toISODate, workoutSummary } from "../ui.js";
+import { fmtDate, fmtInt, h, icon, parseISODate, partnerBadge, plural, showError, tagClass, tagList, todayISO, toISODate, workoutSummary } from "../ui.js";
 
 const RECENT_LIMIT = 30; // enough to hold everyone's workouts from today
 
 export async function render(root, ctx) {
   const { store, state } = ctx;
-  const [mine, recent] = await Promise.all([store.getWorkouts({ userId: state.me.id }), store.getRecentActivity(RECENT_LIMIT)]);
+  const [mine, recent, routines] = await Promise.all([
+    store.getWorkouts({ userId: state.me.id }),
+    store.getRecentActivity(RECENT_LIMIT),
+    store.getRoutines({ userId: state.me.id }),
+  ]);
   if (!ctx.alive()) return;
 
   const today = todayISO();
@@ -31,7 +36,7 @@ export async function render(root, ctx) {
     weekStrip(byDate, ctx),
     ...friendsTraining(recent, state.me.id).map((x) => trainingCard(x, (w) => ctx.go("review", { workout: w }))),
     ...(current || plan ? [continueCard(current, plan, ctx)] : []),
-    startSection(workouts, Boolean(current || plan), ctx),
+    startSection(workouts, Boolean(current || plan), routines, ctx),
     lastLift(workouts.find((w) => w.date !== today && lifts(w.sets).length)) || "",
   );
 }
@@ -121,7 +126,47 @@ function continueCard(w, plan, ctx) {
   );
 }
 
-function startSection(workouts, started, ctx) {
+/** My routines: tap to start one, "…" to rename, update or delete it. */
+function routineGroup(routines, workouts, ctx) {
+  if (!routines.length) {
+    return workouts.length ? h("p", { class: "muted small summary", text: "Tip: open a workout and tap “Save as routine” to start it from here with one tap." }) : null;
+  }
+  return [
+    h("h3", { class: "section-title", text: "Routines" }),
+    h(
+      "div",
+      { class: "card nav-list" },
+      routines.map((r) => {
+        const asWorkout = routineAsWorkout(r, ctx.state.exercises);
+        const count = groupByExercise(asWorkout.sets).length;
+        const start = async (e) => {
+          const row = e.currentTarget;
+          row.disabled = true; // one tap, one start
+          try {
+            await startRoutine(ctx, r);
+          } catch (err) {
+            showError(err);
+          } finally {
+            row.disabled = false;
+          }
+        };
+        return h(
+          "div",
+          { class: "nav-split" },
+          navRow({
+            lead: h("span", { class: `nav-icon${r.tags[0] ? ` ${tagClass(r.tags[0])}` : ""}` }, icon("list")),
+            title: r.name,
+            sub: count ? `${plural(count, "exercise")}: ${exercisePreview(asWorkout)}` : "Its exercises no longer exist",
+            onclick: start,
+          }),
+          h("button", { type: "button", class: "icon-btn", "aria-label": `Change routine ${r.name}`, title: "Rename, update or delete", onclick: () => manageRoutine(ctx, r) }, icon("more")),
+        );
+      }),
+    ),
+  ];
+}
+
+function startSection(workouts, started, routines, ctx) {
   const lastTagged = workouts.find((w) => w.date !== todayISO() && w.sets.length && w.tags.length);
   const lead = (name, tag) => h("span", { class: `nav-icon${tag ? ` ${tagClass(tag)}` : ""}` }, icon(name));
   return h(
@@ -144,6 +189,7 @@ function startSection(workouts, started, ctx) {
         ? null
         : navRow({ lead: lead("plus"), title: "Start empty", sub: "Add exercises as you go", onclick: () => ctx.go("workout", { date: todayISO() }) }),
     ),
+    routineGroup(routines, workouts, ctx),
   );
 }
 

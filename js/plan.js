@@ -11,6 +11,7 @@
 // Everything except loadPlan / savePlan / updatePlan is pure and safe to import from Node.
 
 import { isCardio } from "./cardio.js";
+import { repointItems } from "./store.js";
 
 const PREFIX = "workout-tracker:plan:";
 const FIELDS = ["weight_lb", "reps", "duration_sec", "distance_mi", "notes"];
@@ -102,7 +103,8 @@ export function copySets(exercise, source, mode, mine, delta = 0) {
         notes: from.notes || null,
       };
     }
-    const weight = mode === "blank" ? null : Math.max(0, Math.round((from.weight_lb + delta) * 100) / 100);
+    // A routine saved from a plan can have sets without a weight.
+    const weight = mode === "blank" || from.weight_lb == null ? null : Math.max(0, Math.round((from.weight_lb + delta) * 100) / 100);
     return { weight_lb: weight, reps: from.reps };
   });
 }
@@ -129,6 +131,25 @@ export function savePlan(userId, date, plan) {
     else localStorage.removeItem(keyFor(userId, date));
   } catch (err) {
     throw new Error(`Could not save the plan on this device: ${err.message}`);
+  }
+}
+
+/** After two exercises were merged: use the kept one in every plan on this device. */
+export function repointPlans(fromId, intoId) {
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key.startsWith(PREFIX)) keys.push(key);
+  }
+  for (const key of keys) {
+    try {
+      const plan = JSON.parse(localStorage.getItem(key));
+      if (!plan?.exercises?.some((e) => e.exercise_id === fromId)) continue;
+      plan.exercises = repointItems(plan.exercises, fromId, intoId);
+      localStorage.setItem(key, JSON.stringify(plan));
+    } catch {
+      /* unreadable plan: it is ignored everywhere else too */
+    }
   }
 }
 
