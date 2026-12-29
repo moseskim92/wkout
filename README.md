@@ -20,6 +20,14 @@ logs their own lifts from their phone, and everyone can see everyone else's prog
 - **Copy a workout**: take a friend's workout or one of your own, leave out exercises, start from
   your last weights, theirs, or blank, nudge by 5 lb, and send it to any date. Tick "Trained with"
   to note who you trained with.
+- **Train together**: link today's workout with one or more friends (Today → Train together, or
+  the chip on the workout screen). The friend gets a "Join" prompt. From then on an exercise
+  either of you adds shows up in the other's workout as planned sets with their own numbers:
+  their last weights if they have done it before, otherwise your reps with the weight left
+  blank. Under each exercise you see what the other has logged. Everyone still checks off
+  their own sets, removing an exercise only removes it for you, and "Change" → "Stop training
+  together" ends it. Phones look for changes about every 20 seconds while the workout is open,
+  so with weak signal an addition arrives when both phones have had a connection.
 - **Cardio**: runs, rides, rowing and so on are logged as time and, if you like, distance and a
   note; the app works out the pace. You can add your own activities.
 - **History**: a month calendar with a colored mark per tag, or a plain list. Filter by tag, see
@@ -194,7 +202,8 @@ signal doesn't matter once the app has been opened once with a connection.
 - **Two phones, same day:** if the same person starts today's workout on two devices while
   one is offline, the sets are combined into one day when it reconnects.
 - **Pictures and how-to steps** for an exercise are kept after you have opened them once.
-- Plans (unchecked sets) still live only on the device they were made on.
+- Plans (unchecked sets) still live only on the device they were made on. When you train
+  together, only the list of exercises is shared, not the planned numbers.
 
 To try the offline behaviour without touching real data, open the app with `?local=1&sync=1`
 (a practice copy in front of the local-mode data). `?direct=1` skips the offline layer and
@@ -226,6 +235,7 @@ off unless you add `?sw=1`, so edits show up while developing.
 | `js/muscle-suggest.js` | Pure: muscles and equipment from a name, duplicates, library search. |
 | `js/exercise-library.js` | Generated: name, equipment and muscles of about 740 exercises. |
 | `js/routines.js` | Save, start and manage named routines. |
+| `js/together.js`, `js/together-ui.js` | Training together: the rules (pure), and the sheet, join prompt and syncing. |
 | `js/machine-notes.js` | The machine settings note. |
 | `js/user-menu.js`, `js/export.js` | The menu under your name; backup and spreadsheet files. |
 | `js/chart.js` | Small SVG line chart with tooltip (no library). |

@@ -7,8 +7,8 @@
 -- Upgrading from an earlier version of this file? Just run the whole file again. The
 -- "Upgrades" section adds whatever is missing: exercises.muscles, exercises.kind,
 -- workouts.tags, workouts.partner_id, sets.duration_sec and sets.distance_mi, plus the
--- cardio equipment values; the tables exercise_settings and routines are created if they
--- don't exist yet. Nothing is deleted. Until you do, the app shows a message
+-- cardio equipment values; the tables exercise_settings, routines and shared_days are created
+-- if they don't exist yet. Nothing is deleted. Until you do, the app shows a message
 -- asking for it. Publish the matching app version at about the same time: versions from
 -- before workouts.partner_id can't load workouts once that column exists.
 --
@@ -105,6 +105,20 @@ create table if not exists public.routines (
 );
 create index if not exists routines_user_idx on public.routines (user_id);
 
+-- Training together: one row per person and day. with_ids = the people they train with that
+-- day, exercise_ids = the exercises in their workout so far, in order (done or still planned).
+-- A partner's app reads it to add the same exercises to its own plan. The ids in the two
+-- arrays are not foreign keys: the app skips people and exercises that are gone.
+create table if not exists public.shared_days (
+  user_id       uuid not null references public.users (id) on delete cascade,
+  date          date not null,
+  with_ids      uuid[] not null default '{}',
+  exercise_ids  uuid[] not null default '{}',
+  updated_at    timestamptz not null default now(),
+  primary key (user_id, date)
+);
+create index if not exists shared_days_date_idx on public.shared_days (date);
+
 -- ---------------------------------------------------------------------------
 -- Upgrades (no-ops on a fresh install; bring an older install up to date)
 -- ---------------------------------------------------------------------------
@@ -152,7 +166,7 @@ alter table public.workouts add constraint workouts_tags_allowed check (tags <@ 
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete
   on table public.users, public.exercises, public.workouts, public.sets,
-           public.exercise_settings, public.routines
+           public.exercise_settings, public.routines, public.shared_days
   to anon, authenticated;
 
 alter table public.users     enable row level security;
@@ -161,6 +175,7 @@ alter table public.workouts  enable row level security;
 alter table public.sets      enable row level security;
 alter table public.exercise_settings enable row level security;
 alter table public.routines          enable row level security;
+alter table public.shared_days       enable row level security;
 
 -- users
 drop policy if exists "anon select users" on public.users;
@@ -221,6 +236,16 @@ create policy "anon select routines" on public.routines for select to anon, auth
 create policy "anon insert routines" on public.routines for insert to anon, authenticated with check (true);
 create policy "anon update routines" on public.routines for update to anon, authenticated using (true) with check (true);
 create policy "anon delete routines" on public.routines for delete to anon, authenticated using (true);
+
+-- shared_days
+drop policy if exists "anon select shared_days" on public.shared_days;
+drop policy if exists "anon insert shared_days" on public.shared_days;
+drop policy if exists "anon update shared_days" on public.shared_days;
+drop policy if exists "anon delete shared_days" on public.shared_days;
+create policy "anon select shared_days" on public.shared_days for select to anon, authenticated using (true);
+create policy "anon insert shared_days" on public.shared_days for insert to anon, authenticated with check (true);
+create policy "anon update shared_days" on public.shared_days for update to anon, authenticated using (true) with check (true);
+create policy "anon delete shared_days" on public.shared_days for delete to anon, authenticated using (true);
 
 -- ---------------------------------------------------------------------------
 -- Seed exercises (mirrors js/exercises-seed.js; muscles = each entry's `primary`).

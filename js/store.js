@@ -22,6 +22,9 @@
 //   RoutineItem { exercise_id, sets: [{ weight_lb, reps, duration_sec, distance_mi }] }
 //             (null = left blank. exercise_id may point at an exercise that is gone: skip it)
 //   ExerciseSetting { exercise_id, note, updated_at }   (one person's machine settings)
+//   SharedDay { user_id, date, with_ids: string[], exercise_ids: string[], updated_at }
+//             (training together, see together.js: who this person trains with that day, and
+//              the exercises in their workout so far. Ids may point at rows that are gone.)
 //
 // Client ids: every create method takes an optional `id` (a uuid from newId()) that becomes the
 // row's id. Creating a row whose id already exists changes nothing and returns the stored row,
@@ -57,8 +60,11 @@
 //   getRoutines({userId?})                       -> Routine[] sorted by name
 //   saveRoutine({id?, user_id, name, tags, items}) W -> Routine [replay]; creates it, or replaces the one with that id
 //   deleteRoutine(id)                          W -> void [replay]
+//   getSharedDays(date)                          -> SharedDay[], everyone's for that day
+//   setSharedDay(userId, date, {with_ids, exercise_ids}) W -> SharedDay [replay]; creates the row or replaces it
 //   exportAll()                                  -> { users, exercises, workouts, sets, routines, exercise_settings }
-//                                                   (every row of every table, as stored)
+//                                                   (every row of every table, as stored; shared_days is
+//                                                    left out, it only matters on the day itself)
 
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "../config.js";
 import { MUSCLES } from "./exercises-seed.js";
@@ -211,6 +217,25 @@ export function repointItems(items, fromId, intoId) {
   }
   return out;
 }
+
+/** A list of ids without blanks or repeats, in the order given. */
+export function cleanIds(ids) {
+  return [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === "string" && id))];
+}
+
+export function normalizeSharedDay(r) {
+  return r && { user_id: r.user_id, date: r.date, with_ids: cleanIds(r.with_ids), exercise_ids: cleanIds(r.exercise_ids), updated_at: r.updated_at || null };
+}
+
+/** The ISO date `days` before an ISO date. */
+export function daysBefore(date, days) {
+  const [y, m, d] = String(date).split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d - days));
+  return t.toISOString().slice(0, 10);
+}
+
+/** Shared days older than this many days are deleted when their owner saves a new one. */
+export const SHARED_DAYS_KEPT = 14;
 
 export function byName(a, b) {
   return a.name.localeCompare(b.name);

@@ -23,9 +23,10 @@ const META_KEY = "workout-tracker:sync-meta:v1";
 const REJECTED_KEY = "workout-tracker:sync-rejected:v1";
 
 /** Bump when schema.sql changes, so "the database is up to date" is checked again. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const RECENT_DAYS = 21; // how far back the frequent pull looks
+const SHARED_DAYS = 3; // training-together rows only matter on the day itself
 const FULL_EVERY_MS = 12 * 60 * 60 * 1000; // everything, twice a day
 const STALE_MS = 20 * 1000; // a screen asks for a pull when the mirror is older than this
 const READ_WAIT_MS = 1200; // ...and waits this long for it before showing what it has
@@ -39,6 +40,7 @@ export const NEEDS_CONNECTION = "This needs a connection. Try again when you hav
 /**
  * Changes that are queued. `collection` marks methods that create a row: the row's id is
  * chosen here. `upsert` means sending it twice is harmless and replaying must overwrite.
+ * `latest` gives a key: a newer change with the same key replaces an older one still waiting.
  */
 const QUEUED = {
   createExercise: { collection: "exercises" },
@@ -51,6 +53,7 @@ const QUEUED = {
   saveRoutine: { collection: "routines", upsert: true },
   deleteRoutine: {},
   setExerciseSetting: {},
+  setSharedDay: { latest: (args) => `${args[0]}|${args[1]}` },
 };
 
 /** Creates that carry the time they happened. */
@@ -59,12 +62,13 @@ const STAMPED = new Set(["createWorkout", "addSet"]);
 /** Changes that go straight to the database and fail without a connection. */
 const ONLINE_ONLY = new Set(["createUser", "updateExercise", "mergeExercises"]);
 
-/** Tables that are small enough to fetch whole on every pull: [table, order columns]. */
+/** Tables that are small enough to fetch on every pull: [table, order columns, optional filter]. */
 const SMALL_TABLES = [
   ["users", ["id"]],
   ["exercises", ["id"]],
   ["routines", ["id"]],
   ["exercise_settings", ["user_id", "exercise_id"]],
+  ["shared_days", ["user_id", "date"], (q) => q.gte("date", isoDaysAgo(SHARED_DAYS))],
 ];
 
 // Postgres / PostgREST codes that mean "this database is older than the app".
@@ -234,7 +238,7 @@ async function fetchAll(db, table, order, filter = (q) => q) {
 /** The two pulls, on a supabase-js client. */
 export function supabaseSource(db) {
   const small = async () => {
-    const lists = await Promise.all(SMALL_TABLES.map(([table, order]) => fetchAll(db, table, order)));
+    const lists = await Promise.all(SMALL_TABLES.map(([table, order, filter]) => fetchAll(db, table, order, filter)));
     return Object.fromEntries(SMALL_TABLES.map(([table], i) => [table, lists[i]]));
   };
   return {
@@ -497,7 +501,11 @@ export class OfflineStore {
     if (STAMPED.has(method) && !args[0].created_at) args[0] = { ...args[0], created_at: new Date().toISOString() };
     const result = await this.mirror[method](...args); // throws on bad input: nothing is queued
     if (!this._cancelsOut(method, args)) {
-      const ops = this._ops();
+      let ops = this._ops();
+      if (spec.latest) {
+        const key = spec.latest(args);
+        ops = ops.filter((op) => op.method !== method || spec.latest(op.args) !== key || this.inFlight.has(op.n));
+      }
       ops.push({ n: uuid(), method, args, at: Date.now(), tries: 0 });
       // Can't keep it safe on the phone: it must reach the database now, or fail loudly.
       if (!this._set(OUTBOX_KEY, ops)) await this._sendNow(method, args);
@@ -868,8 +876,8 @@ export function createPracticeStore() {
     },
   });
   const rows = () => {
-    const { users, exercises, workouts, sets, routines, exercise_settings } = base._load();
-    return JSON.parse(JSON.stringify({ users, exercises, workouts, sets, routines, exercise_settings }));
+    const { users, exercises, workouts, sets, routines, exercise_settings, shared_days } = base._load();
+    return JSON.parse(JSON.stringify({ users, exercises, workouts, sets, routines, exercise_settings, shared_days }));
   };
   const source = {
     async pullAll() {

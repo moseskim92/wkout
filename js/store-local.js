@@ -6,16 +6,20 @@ import {
   byDateDesc,
   byName,
   bySetOrder,
+  cleanIds,
   cleanMuscles,
   cleanRoutineItems,
   cleanTags,
+  daysBefore,
   duplicateExerciseError,
   groupSetsIntoSessions,
   newId,
   normalizeRoutine,
   normalizeSet,
+  normalizeSharedDay,
   normalizeWorkout,
   repointItems,
+  SHARED_DAYS_KEPT,
 } from "./store.js";
 
 const KEY = "workout-tracker:db:v1";
@@ -68,7 +72,7 @@ function migrate(db) {
     db.seeded = EXERCISE_SEED.map(exerciseKey);
     changed = true;
   }
-  for (const table of ["routines", "exercise_settings"]) {
+  for (const table of ["routines", "exercise_settings", "shared_days"]) {
     if (!Array.isArray(db[table])) {
       db[table] = [];
       changed = true;
@@ -112,6 +116,7 @@ export class LocalStore {
         sets: [],
         routines: [],
         exercise_settings: [],
+        shared_days: [],
         seeded: EXERCISE_SEED.map(exerciseKey),
       };
       this._save(db);
@@ -424,6 +429,27 @@ export class LocalStore {
     const db = this._load();
     db.routines = db.routines.filter((r) => r.id !== id);
     this._save(db);
+  }
+
+  // ---- training together -------------------------------------------------------------
+
+  async getSharedDays(date) {
+    return this._load()
+      .shared_days.filter((r) => r.date === date)
+      .map((r) => normalizeSharedDay(clone(r)));
+  }
+
+  async setSharedDay(userId, date, { with_ids = [], exercise_ids = [] } = {}) {
+    const db = this._load();
+    if (!db.users.some((u) => u.id === userId)) throw new Error("Unknown user.");
+    let row = db.shared_days.find((r) => r.user_id === userId && r.date === date);
+    if (!row) db.shared_days.push((row = { user_id: userId, date }));
+    Object.assign(row, { with_ids: cleanIds(with_ids).filter((id) => id !== userId), exercise_ids: cleanIds(exercise_ids), updated_at: now() });
+    // Old days are of no use to anyone.
+    const cutoff = daysBefore(date, SHARED_DAYS_KEPT);
+    db.shared_days = db.shared_days.filter((r) => r.user_id !== userId || r.date >= cutoff);
+    this._save(db);
+    return normalizeSharedDay(clone(row));
   }
 
   // ---- backup ------------------------------------------------------------------------

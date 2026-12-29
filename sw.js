@@ -44,6 +44,8 @@ const ASSETS = [
   "js/store-supabase.js",
   "js/store.js",
   "js/sync.js",
+  "js/together-ui.js",
+  "js/together.js",
   "js/ui.js",
   "js/user-menu.js",
   "js/views/copy-pick.js",

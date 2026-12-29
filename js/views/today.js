@@ -7,20 +7,23 @@ import { loadPlan, plannedCount } from "../plan.js";
 import { manageRoutine, routineAsWorkout, startRoutine } from "../routines.js";
 import { groupByExercise, lifts, volume } from "../stats.js";
 import { WORKOUT_TAGS, workoutHasContent } from "../store.js";
+import { nameList } from "../together.js";
+import { hideInvite, inviteCard, namesOf, NO_LINK, openTogetherSheet, readLink, setPartners } from "../together-ui.js";
 import { fmtDate, fmtInt, h, icon, parseISODate, partnerBadge, plural, showError, tagClass, tagList, todayISO, toISODate, workoutSummary } from "../ui.js";
 
 const RECENT_LIMIT = 30; // enough to hold everyone's workouts from today
 
 export async function render(root, ctx) {
   const { store, state } = ctx;
-  const [mine, recent, routines] = await Promise.all([
+  const today = todayISO();
+  const [mine, recent, routines, link] = await Promise.all([
     store.getWorkouts({ userId: state.me.id }),
     store.getRecentActivity(RECENT_LIMIT),
     store.getRoutines({ userId: state.me.id }),
+    readLink(ctx, today).catch(() => NO_LINK),
   ]);
   if (!ctx.alive()) return;
 
-  const today = todayISO();
   const workouts = mine.filter(workoutHasContent);
   const byDate = new Map(workouts.map((w) => [w.date, w]));
   const current = byDate.get(today) || null;
@@ -34,9 +37,21 @@ export async function render(root, ctx) {
       h("h2", { class: "page-title", text: "Today" }),
     ),
     weekStrip(byDate, ctx),
+    ...link.invites.map((id) =>
+      inviteCard(ctx, id, {
+        onJoin: async () => {
+          await setPartners(ctx, today, [...link.partners, id]);
+          ctx.go("workout", { date: today });
+        },
+        onHide: async () => {
+          hideInvite(ctx, today, id);
+          ctx.rerender();
+        },
+      }),
+    ),
     ...friendsTraining(recent, state.me.id).map((x) => trainingCard(x, (w) => ctx.go("review", { workout: w }))),
     ...(current || plan ? [continueCard(current, plan, ctx)] : []),
-    startSection(workouts, Boolean(current || plan), routines, ctx),
+    startSection(workouts, Boolean(current || plan), routines, ctx, link),
     lastLift(workouts.find((w) => w.date !== today && lifts(w.sets).length)) || "",
   );
 }
@@ -166,7 +181,13 @@ function routineGroup(routines, workouts, ctx) {
   ];
 }
 
-function startSection(workouts, started, routines, ctx) {
+function startSection(workouts, started, routines, ctx, link) {
+  const together = async () => {
+    const ids = await openTogetherSheet(ctx, todayISO(), link);
+    if (!ids) return;
+    if (ids.length) ctx.go("workout", { date: todayISO() });
+    else ctx.rerender();
+  };
   const lastTagged = workouts.find((w) => w.date !== todayISO() && w.sets.length && w.tags.length);
   const lead = (name, tag) => h("span", { class: `nav-icon${tag ? ` ${tagClass(tag)}` : ""}` }, icon(name));
   return h(
@@ -185,6 +206,12 @@ function startSection(workouts, started, routines, ctx) {
           })
         : null,
       navRow({ lead: lead("copy"), title: "Copy a workout", sub: "From a friend or your own history", onclick: () => ctx.go("copy") }),
+      navRow({
+        lead: lead("people"),
+        title: link.partners.length ? `Training with ${nameList(namesOf(ctx, link.partners))}` : "Train together",
+        sub: link.partners.length ? "Tap to change who, or to stop" : "Exercises you each add show up for both",
+        onclick: together,
+      }),
       started
         ? null
         : navRow({ lead: lead("plus"), title: "Start empty", sub: "Add exercises as you go", onclick: () => ctx.go("workout", { date: todayISO() }) }),

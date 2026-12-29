@@ -32,6 +32,8 @@ import {
 } from "../plan.js";
 import { saveAsRoutine } from "../routines.js";
 import { cleanTags, WORKOUT_TAGS, workoutHasContent } from "../store.js";
+import { nameList, partnerSignature } from "../together.js";
+import { hideInvite, inviteCard, namesOf, NO_LINK, openTogetherSheet, publishMine, readLink, setPartners, setsByExercise, syncTogether } from "../together-ui.js";
 import { groupByExercise, isPR, overLastTime, suggestNext, trainingNow } from "../stats.js";
 import {
   confirmDialog,
@@ -62,6 +64,9 @@ let tagsOpen = false;
 let drawSeq = 0;
 let seenVersion; // state.exercisesVersion the cached sessions belong to
 let ticker = null;
+// Training together: when the partners' side was last looked at, and what it looked like.
+const PARTNER_POLL_MS = 20 * 1000;
+let partnerPoll = { at: 0, busy: false };
 
 // All writes go through one queue so edits, checks and deletes apply in order.
 let chain = Promise.resolve();
@@ -145,6 +150,13 @@ async function draw(root, ctx) {
   }
 
   await chain; // let pending writes land before reading
+  // Training together: what partners added goes into the plan before the plan is read.
+  // Whatever goes wrong here must never keep the workout from opening.
+  const together = await enqueue(() => syncTogether(ctx, date)).catch((err) => {
+    console.warn(err);
+    return { link: NO_LINK, workouts: [] };
+  });
+  const { link } = together;
   const workout = await store.getWorkoutByDate(me.id, date);
   const plan = await usablePlan(ctx, date);
   const groups = groupByExercise(workout?.sets || []);
@@ -163,6 +175,7 @@ async function draw(root, ctx) {
   const [notesByExercise, ...priors] = await Promise.all([loadMachineNotes(ctx), ...items.map((it) => loadPrior(store, me.id, it.id, date))]);
   if (!ctx.alive() || seq !== drawSeq) return;
   orders.set(day, order);
+  publishMine(ctx, date, link, order);
 
   const isDone = (it) => !it.planned.length;
   const currentIndex = items.findIndex((it) => !isDone(it));
@@ -195,7 +208,7 @@ async function draw(root, ctx) {
     }
     return refresh();
   };
-  const view = { ctx, store, me, date, day, workout, notesByExercise, refresh, act };
+  const view = { ctx, store, me, date, day, workout, notesByExercise, refresh, act, partnerSets: setsByExercise(ctx, together.workouts) };
 
   const tags = workout ? workout.tags : plan?.tags || [];
   const totalPlanned = plannedCount(plan);
@@ -256,25 +269,60 @@ async function draw(root, ctx) {
       )
     : null;
 
+  // ---- training together ----
+  const linked = link.partners.length > 0;
+  const changeTogether = async () => {
+    document.activeElement?.blur?.();
+    const ids = await openTogetherSheet(ctx, date, link);
+    if (!ids) return;
+    toast(ids.length ? `Training with ${nameList(namesOf(ctx, ids))}` : "Stopped training together", "info");
+    refresh();
+  };
+  const invites = isToday
+    ? link.invites.map((id) =>
+        inviteCard(ctx, id, {
+          onJoin: async () => {
+            await setPartners(ctx, date, [...link.partners, id]);
+            refresh();
+          },
+          onHide: async () => {
+            hideInvite(ctx, date, id);
+            refresh();
+          },
+        }),
+      )
+    : [];
+  const togetherBtn =
+    isToday && !linked
+      ? h("button", { type: "button", class: "chip together-btn", onclick: changeTogether }, icon("people"), "Train together")
+      : null;
+
   const partner = workout ? workout.partner : plan?.partner;
-  const partnerRow = partner
+  const partnerRow = linked
     ? h(
         "p",
         { class: "partner-row small" },
-        h("span", { class: "badge partner", text: `with ${partner.name}` }),
-        h("button", {
-          type: "button",
-          class: "link-btn muted small",
-          "aria-label": `Remove ${partner.name} as training partner`,
-          text: "Remove",
-          onclick: () =>
-            act(async () => {
-              if (workout) await store.updateWorkout(workout.id, { partner_id: null });
-              else updatePlan(me.id, date, (p) => (p.partner = null));
-            }),
-        }),
+        h("span", { class: "badge partner is-live", text: `Training with ${nameList(namesOf(ctx, link.partners))}` }),
+        h("button", { type: "button", class: "link-btn muted small", "aria-label": "Change who you train with, or stop", text: "Change", onclick: changeTogether }),
       )
-    : null;
+    : partner
+      ? h(
+          "p",
+          { class: "partner-row small" },
+          h("span", { class: "badge partner", text: `with ${partner.name}` }),
+          h("button", {
+            type: "button",
+            class: "link-btn muted small",
+            "aria-label": `Remove ${partner.name} as training partner`,
+            text: "Remove",
+            onclick: () =>
+              act(async () => {
+                if (workout) await store.updateWorkout(workout.id, { partner_id: null });
+                else updatePlan(me.id, date, (p) => (p.partner = null));
+              }),
+          }),
+        )
+      : null;
 
   const allSets = workout?.sets || [];
   const summary = allSets.length
@@ -321,7 +369,8 @@ async function draw(root, ctx) {
     header,
     dateBar,
     progress || "",
-    tagRow(view, tags),
+    ...invites,
+    tagRow(view, tags, togetherBtn),
     partnerRow || "",
     summary,
     ...items.map((it, i) => (isOpen(it, i) ? openCard(view, it, priors[i], i === currentIndex) : closedCard(view, it, priors[i]))),
@@ -350,6 +399,16 @@ async function draw(root, ctx) {
     ),
   );
   startTicker({ rest, elapsed, workout, userId: me.id, date });
+
+  // While linked, look at the partners' side now and then, and redraw when it changed.
+  partnerPoll.at = Date.now();
+  partnerPoll.check = !linked
+    ? null
+    : async () => {
+        const next = await readLink(ctx, date);
+        const theirs = (await Promise.all(next.partners.map((id) => store.getWorkoutByDate(id, date)))).filter(Boolean);
+        if (ctx.alive() && seq === drawSeq && partnerSignature(next, theirs) !== partnerSignature(link, together.workouts)) refresh();
+      };
 }
 
 /** The day's plan, without exercises that no longer exist. */
@@ -370,7 +429,7 @@ async function usablePlan(ctx, date) {
 
 // ---- day tags -----------------------------------------------------------------------------
 
-function tagRow(view, tags) {
+function tagRow(view, tags, extra = null) {
   const { store, me, date, act, refresh } = view;
   const shown = tagsOpen ? WORKOUT_TAGS : tags;
   return h(
@@ -405,6 +464,7 @@ function tagRow(view, tags) {
         refresh();
       },
     }),
+    tagsOpen ? null : extra,
   );
 }
 
@@ -538,6 +598,7 @@ function openCard(view, it, prior, isCurrent) {
       h("p", { class: "last-time", text: last ? `Last time: ${last.sets.map(fmtSet).join(", ")} (${fmtDate(last.date)})` : "First time logging this one." }),
     ),
     ex && view.notesByExercise ? machineNote(view.ctx, view.notesByExercise, ex) : null,
+    partnerLines(view, it),
     hintRow,
     h(
       "div",
@@ -558,6 +619,18 @@ function openCard(view, it, prior, isCurrent) {
       it.planned.length ? h("button", { type: "button", class: "btn", text: "Log all", "aria-label": `Log all planned sets of ${ex?.name}`, onclick: () => logPlanned(view, [it]) }) : null,
       h("button", { type: "button", class: "link-btn muted small push", text: "Remove", "aria-label": `Remove ${ex?.name || "exercise"} from this workout`, onclick: remove }),
     ),
+  );
+}
+
+/** What the people I train with have logged for this exercise today: "Mk: 95×10, 95×10". */
+function partnerLines(view, it) {
+  const theirs = view.partnerSets.get(it.id);
+  if (!theirs?.length) return null;
+  const text = (sets) => (isCardio(it.exercise) ? sets.map(fmtCardio) : sets.map(fmtSet)).join(", ");
+  return h(
+    "div",
+    { class: "partner-sets" },
+    theirs.map((p) => h("p", { class: "small" }, h("strong", { text: `${p.name}: ` }), text(p.sets))),
   );
 }
 
@@ -869,6 +942,20 @@ async function undoAutoCreated(view) {
   await pruneIfEmpty(view);
 }
 
+// ---- training together: watching the partners' side ------------------------------------------
+
+/** Called every second by the ticker; does something every PARTNER_POLL_MS while the screen is in use. */
+function pollPartners() {
+  const { check, busy, at } = partnerPoll;
+  if (!check || busy || Date.now() - at < PARTNER_POLL_MS) return;
+  if (document.visibilityState !== "visible" || document.querySelector("dialog[open]")) return;
+  partnerPoll.busy = true;
+  partnerPoll.at = Date.now();
+  check()
+    .catch(() => {})
+    .finally(() => (partnerPoll.busy = false));
+}
+
 // ---- rest timer -----------------------------------------------------------------------------
 
 // When this device last logged a set. sessionStorage, so it survives a reload of the tab.
@@ -905,6 +992,7 @@ function startTicker({ rest, elapsed, workout, userId, date }) {
     if (sec != null) time.textContent = fmtDuration(sec);
     const live = trainingNow(workout, todayISO());
     elapsed.textContent = live ? ` · ${fmtDuration(Math.max(0, (Date.now() - live.startedAt) / 1000))} elapsed` : "";
+    pollPartners();
   };
   tick();
   ticker = setInterval(tick, 1000);

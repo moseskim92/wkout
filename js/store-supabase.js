@@ -7,16 +7,20 @@ import {
   byDateDesc,
   byName,
   bySetOrder,
+  cleanIds,
   cleanMuscles,
   cleanRoutineItems,
   cleanTags,
+  daysBefore,
   duplicateExerciseError,
   groupSetsIntoSessions,
   newId,
   normalizeRoutine,
   normalizeSet,
+  normalizeSharedDay,
   normalizeWorkout,
   repointItems,
+  SHARED_DAYS_KEPT,
 } from "./store.js";
 
 // One request loads a workout with its owner and its sets (each joined to its exercise).
@@ -95,6 +99,7 @@ export class SupabaseStore {
       this.db.from("sets").select("duration_sec, distance_mi").limit(1),
       this.db.from("routines").select(`items, ${ROUTINE_SELECT}`).limit(1),
       this.db.from("exercise_settings").select("note").limit(1),
+      this.db.from("shared_days").select("with_ids, exercise_ids").limit(1),
     ]);
     return { ok: !results.some(({ error }) => error && OUTDATED_CODES.has(error.code)) };
   }
@@ -340,6 +345,31 @@ export class SupabaseStore {
         .select("exercise_id, note, updated_at")
         .single(),
     );
+  }
+
+  // ---- training together -------------------------------------------------------------
+
+  async getSharedDays(date) {
+    const rows = unwrap(await this.db.from("shared_days").select("*").eq("date", date).order("user_id", { ascending: true }));
+    return (rows || []).map(normalizeSharedDay);
+  }
+
+  async setSharedDay(userId, date, { with_ids = [], exercise_ids = [] } = {}) {
+    const row = {
+      user_id: userId,
+      date,
+      with_ids: cleanIds(with_ids).filter((id) => id !== userId),
+      exercise_ids: cleanIds(exercise_ids),
+      updated_at: new Date().toISOString(),
+    };
+    const saved = unwrap(await this.db.from("shared_days").upsert(row, { onConflict: "user_id,date" }).select("*").single());
+    try {
+      // Old days are of no use to anyone; if this fails, the next save clears them.
+      await this.db.from("shared_days").delete().eq("user_id", userId).lt("date", daysBefore(date, SHARED_DAYS_KEPT));
+    } catch {
+      /* not worth failing the save for */
+    }
+    return normalizeSharedDay(saved);
   }
 
   // ---- routines ----------------------------------------------------------------------

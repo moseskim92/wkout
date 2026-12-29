@@ -2594,3 +2594,61 @@ dialog.detail[open] {
 .topbar .brand {
   white-space: nowrap;
 }
+
+/* ---- training together ---- */
+.invite-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.invite-card .invite-actions .btn {
+  flex: 1 1 0;
+  width: auto;
+  margin-top: 0;
+}
+.chip.together-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.chip.together-btn svg {
+  width: 16px;
+  height: 16px;
+}
+.badge.partner.is-live::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--c-orange);
+  vertical-align: 1px;
+}
+.partner-sets {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--c-orange) 8%, var(--surface));
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.partner-sets p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.partner-sets strong {
+  color: var(--text);
+}
+.together-how {
+  margin: 0 0 12px;
+}
+.together-list {
+  margin-bottom: 12px;
+}
+.together-stop {
+  margin-top: 8px;
+}
+.together-stop + .together-how {
+  margin: 8px 0 0;
+}
