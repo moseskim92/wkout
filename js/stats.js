@@ -1,4 +1,12 @@
 // Pure workout math. No DOM, no storage; safe to import from Node for testing.
+// Cardio entries never count here: they have no weight, so no volume, PR or 1RM.
+
+import { isCardio } from "./cardio.js";
+
+/** The strength sets of a list (cardio entries left out). */
+export function lifts(sets) {
+  return (sets || []).filter((s) => !isCardio(s.exercise));
+}
 
 /** Estimated one-rep max (Epley): w * (1 + reps / 30). A single rep is the weight itself. */
 export function epley1RM(weight, reps) {
@@ -22,7 +30,7 @@ export function isBetterSet(a, b) {
 /** The top set: heaviest weight, ties broken by reps. Sets with 0 reps are ignored. */
 export function topSet(sets) {
   let best = null;
-  for (const s of sets || []) {
+  for (const s of lifts(sets)) {
     if ((Number(s.reps) || 0) <= 0) continue;
     if (isBetterSet(s, best)) best = s;
   }
@@ -32,21 +40,21 @@ export function topSet(sets) {
 /** Total volume in lb (sum of weight * reps). */
 export function volume(sets) {
   let v = 0;
-  for (const s of sets || []) v += (Number(s.weight_lb) || 0) * (Number(s.reps) || 0);
+  for (const s of lifts(sets)) v += (Number(s.weight_lb) || 0) * (Number(s.reps) || 0);
   return v;
 }
 
 /** Best estimated 1RM across a list of sets. */
 export function best1RM(sets) {
   let best = 0;
-  for (const s of sets || []) best = Math.max(best, epley1RM(s.weight_lb, s.reps));
+  for (const s of lifts(sets)) best = Math.max(best, epley1RM(s.weight_lb, s.reps));
   return best;
 }
 
 /** Most reps in a single set (used for bodyweight-only movements). */
 export function maxReps(sets) {
   let best = 0;
-  for (const s of sets || []) best = Math.max(best, Number(s.reps) || 0);
+  for (const s of lifts(sets)) best = Math.max(best, Number(s.reps) || 0);
   return best;
 }
 
@@ -144,4 +152,32 @@ export function exerciseSummary(sessions) {
     if (!last || s.date > last) last = s.date;
   }
   return { bestSet, bestE1RM, sessions: count, lastDate: last };
+}
+
+/** Someone counts as training now if their newest set is at most this old. */
+export const TRAINING_NOW_MS = 90 * 60 * 1000;
+
+/**
+ * Is this workout happening right now? It must be dated `today` with its newest set logged
+ * within the last 90 minutes. Returns { minutes } since its first set, or null.
+ */
+export function trainingNow(w, today, now = Date.now()) {
+  if (!w || w.date !== today || !w.sets?.length) return null;
+  const times = w.sets.map((s) => Date.parse(s.created_at)).filter(Number.isFinite);
+  if (!times.length || now - Math.max(...times) > TRAINING_NOW_MS) return null;
+  return { startedAt: Math.min(...times), minutes: Math.max(0, Math.round((now - Math.min(...times)) / 60000)) };
+}
+
+/**
+ * How the best set so far compares with last time: "5 lb over last time", "2 reps over last
+ * time", or "" when it isn't better (or there is nothing to compare with).
+ */
+export function overLastTime(currentSets, lastSets) {
+  const now = topSet(currentSets);
+  const then = topSet(lastSets);
+  if (!now || !then || !isBetterSet(now, then)) return "";
+  const lb = Math.round((now.weight_lb - then.weight_lb) * 100) / 100;
+  if (lb > 0) return `${lb} lb over last time`;
+  const reps = now.reps - then.reps;
+  return `${reps} rep${reps === 1 ? "" : "s"} over last time`;
 }

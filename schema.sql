@@ -4,8 +4,12 @@
 -- constraints are dropped and recreated, and the exercise seed skips rows that already
 -- exist (it only fills in their muscle list if that is still empty).
 --
--- Upgrading from the first version of this file? Just run the whole file again. The
--- "Upgrades" section adds exercises.muscles and workouts.tags to existing tables.
+-- Upgrading from an earlier version of this file? Just run the whole file again. The
+-- "Upgrades" section adds whatever is missing: exercises.muscles, exercises.kind,
+-- workouts.tags, workouts.partner_id, sets.duration_sec and sets.distance_mi, plus the
+-- cardio equipment values. Nothing is deleted. Until you do, the app shows a message
+-- asking for it. Publish the matching app version at about the same time: versions from
+-- before workouts.partner_id can't load workouts once that column exists.
 --
 -- Security model (read README.md): there are no passwords. The public "anon" key in
 -- config.js can read and write every table, so anyone who has the site URL can edit
@@ -26,13 +30,14 @@ create unique index if not exists users_name_unique on public.users (lower(name)
 create table if not exists public.exercises (
   id            uuid primary key default gen_random_uuid(),
   name          text not null check (length(btrim(name)) between 1 and 60),
-  equipment     text not null check (equipment in
-                  ('barbell', 'dumbbell', 'machine', 'smith', 'cable',
-                   'bodyweight', 'kettlebell', 'band', 'other')),
+  -- Allowed values: see exercises_equipment_check in "Upgrades" below.
+  equipment     text not null,
   muscle_group  text not null default 'other' check (muscle_group in
                   ('chest', 'back', 'shoulders', 'legs', 'arms', 'core', 'other')),
   -- Body-map regions this exercise works (see MUSCLES in js/exercises-seed.js).
   muscles       text[] not null default '{}',
+  -- 'strength' = weight x reps, 'cardio' = time and distance.
+  kind          text not null default 'strength',
   -- Who added it; null for the built-in seed. Deleting a user keeps their exercises.
   created_by    uuid references public.users (id) on delete set null,
   created_at    timestamptz not null default now()
@@ -50,6 +55,8 @@ create table if not exists public.workouts (
   notes       text,
   -- Day tags such as 'push' or 'cardio' (see WORKOUT_TAGS in js/store.js).
   tags        text[] not null default '{}',
+  -- Who this person trained with, if anyone. Deleting that user keeps the workout.
+  partner_id  uuid references public.users (id) on delete set null,
   created_at  timestamptz not null default now(),
   -- One workout per person per day; the app adds to it all day.
   constraint workouts_user_date_unique unique (user_id, date)
@@ -65,6 +72,9 @@ create table if not exists public.sets (
   set_order    integer not null default 1,
   reps         integer not null default 0 check (reps >= 0 and reps <= 1000),
   weight_lb    numeric(7, 2) not null default 0 check (weight_lb >= 0 and weight_lb <= 5000),
+  -- Cardio entries use these two and leave reps and weight_lb at 0.
+  duration_sec integer,
+  distance_mi  numeric(6, 2),
   notes        text,
   created_at   timestamptz not null default now()
 );
@@ -76,7 +86,29 @@ create index if not exists sets_exercise_idx on public.sets (exercise_id);
 -- ---------------------------------------------------------------------------
 
 alter table public.exercises add column if not exists muscles text[] not null default '{}';
+alter table public.exercises add column if not exists kind    text not null default 'strength';
 alter table public.workouts  add column if not exists tags    text[] not null default '{}';
+alter table public.workouts  add column if not exists partner_id
+  uuid references public.users (id) on delete set null;
+alter table public.sets      add column if not exists duration_sec integer;
+alter table public.sets      add column if not exists distance_mi  numeric(6, 2);
+
+-- The last four are only used by kind = 'cardio' (which may also use machine and other).
+alter table public.exercises drop constraint if exists exercises_equipment_check;
+alter table public.exercises add constraint exercises_equipment_check check (equipment in
+  ('barbell', 'dumbbell', 'machine', 'smith', 'cable', 'bodyweight', 'kettlebell', 'band', 'other',
+   'treadmill', 'outdoor', 'stationary', 'pool'));
+
+alter table public.exercises drop constraint if exists exercises_kind_check;
+alter table public.exercises add constraint exercises_kind_check check (kind in ('strength', 'cardio'));
+
+alter table public.sets drop constraint if exists sets_duration_sec_check;
+alter table public.sets add constraint sets_duration_sec_check
+  check (duration_sec is null or duration_sec between 0 and 86400);
+
+alter table public.sets drop constraint if exists sets_distance_mi_check;
+alter table public.sets add constraint sets_distance_mi_check
+  check (distance_mi is null or distance_mi between 0 and 999);
 
 alter table public.exercises drop constraint if exists exercises_muscles_allowed;
 alter table public.exercises add constraint exercises_muscles_allowed check (muscles <@ array[
@@ -195,3 +227,25 @@ insert into public.exercises (name, equipment, muscle_group, muscles) values
 on conflict ((lower(name)), equipment) do update
   set muscles = excluded.muscles
   where public.exercises.muscles = '{}';
+
+-- Cardio activities (same rule: rows that already exist are left alone).
+insert into public.exercises (name, equipment, muscle_group, muscles, kind) values
+  ('Run', 'treadmill', 'other', array['quads', 'hamstrings', 'calves']::text[], 'cardio'),
+  ('Run', 'outdoor', 'other', array['quads', 'hamstrings', 'calves']::text[], 'cardio'),
+  ('Walk', 'treadmill', 'other', array['calves', 'quads']::text[], 'cardio'),
+  ('Walk', 'outdoor', 'other', array['calves', 'quads']::text[], 'cardio'),
+  ('Incline Walk', 'treadmill', 'other', array['glutes', 'calves', 'hamstrings']::text[], 'cardio'),
+  ('Cycling', 'outdoor', 'other', array['quads', 'glutes']::text[], 'cardio'),
+  ('Cycling', 'stationary', 'other', array['quads', 'glutes']::text[], 'cardio'),
+  ('Elliptical', 'machine', 'other', array['quads', 'glutes']::text[], 'cardio'),
+  ('Stair Climber', 'machine', 'other', array['glutes', 'quads', 'calves']::text[], 'cardio'),
+  ('Rowing', 'machine', 'other', array['middle back', 'lats', 'quads']::text[], 'cardio'),
+  ('Swim', 'pool', 'other', array['lats', 'shoulders']::text[], 'cardio'),
+  ('Hike', 'outdoor', 'other', array['quads', 'glutes', 'calves']::text[], 'cardio'),
+  ('Jump Rope', 'other', 'other', array['calves']::text[], 'cardio')
+on conflict ((lower(name)), equipment) do update
+  set muscles = excluded.muscles
+  where public.exercises.muscles = '{}';
+
+-- Tell the API about the new columns right away.
+notify pgrst, 'reload schema';

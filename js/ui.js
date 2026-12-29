@@ -1,6 +1,8 @@
 // Small DOM + formatting helpers shared by the views.
 
+import { cardioTotal, fmtCardio, fmtCardioTotal, fmtDistance, fmtDuration, isCardio } from "./cardio.js";
 import { openExerciseDetail } from "./detail.js";
+import { groupByExercise, lifts, topSet, volume } from "./stats.js";
 
 /**
  * Create an element. attrs: class, text, dataset, style (object), on<Event> handlers,
@@ -60,7 +62,7 @@ export function isBackdropClick(e, dlg) {
 
 // ---- confirm dialog (non-blocking replacement for window.confirm) ----------------------
 
-export function confirmDialog(message, { okLabel = "Delete", danger = true } = {}) {
+export function confirmDialog(message, { okLabel = "Delete", cancelLabel = "Cancel", danger = true } = {}) {
   return new Promise((resolve) => {
     const dlg = h(
       "dialog",
@@ -69,7 +71,7 @@ export function confirmDialog(message, { okLabel = "Delete", danger = true } = {
       h(
         "div",
         { class: "row end gap" },
-        h("button", { type: "button", class: "btn ghost", value: "cancel", text: "Cancel" }),
+        h("button", { type: "button", class: "btn ghost", value: "cancel", text: cancelLabel }),
         h("button", { type: "button", class: danger ? "btn danger" : "btn primary", value: "ok", text: okLabel }),
       ),
     );
@@ -141,12 +143,40 @@ export function fmtInt(n) {
   return Math.round(Number(n) || 0).toLocaleString("en-US");
 }
 
-/** "135×8", or "8 reps" for a bodyweight-only set. */
+/** 1 -> "1 set", 3 -> "3 sets". */
+export function plural(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** "135×8", "8 reps" for a bodyweight-only set, "30:00 · 3.1 mi · 9:41/mi" for cardio. */
 export function fmtSet(s) {
   if (!s) return "";
+  if (isCardio(s.exercise) || s.duration_sec || s.distance_mi) return fmtCardio(s);
   const w = Number(s.weight_lb) || 0;
   const r = Number(s.reps) || 0;
   return w > 0 ? `${fmtWeight(w)}×${r}` : `${r} reps`;
+}
+
+/** One exercise's result in a workout: its top set, or the cardio total. */
+export function groupResult(g) {
+  if (isCardio(g.exercise)) return fmtCardioTotal(g.sets);
+  return fmtSet(topSet(g.sets)) || plural(g.sets.length, "set");
+}
+
+/** "4 exercises · 14 sets · 21,350 lb volume · 30:00 cardio · 3.1 mi", or "" without sets. */
+export function workoutSummary(w) {
+  const strength = lifts(w?.sets);
+  const cardio = (w?.sets || []).filter((s) => isCardio(s.exercise));
+  const parts = [];
+  if (strength.length) {
+    parts.push(plural(groupByExercise(strength).length, "exercise"), plural(strength.length, "set"), `${fmtInt(volume(strength))} lb volume`);
+  }
+  if (cardio.length) {
+    const total = cardioTotal(cardio);
+    parts.push(`${fmtDuration(total.duration_sec)} cardio`);
+    if (total.distance_mi) parts.push(`${fmtDistance(total.distance_mi)}\u00a0mi`);
+  }
+  return parts.join(" · ");
 }
 
 // ---- badges ---------------------------------------------------------------------------
@@ -195,7 +225,12 @@ export function tagList(tags) {
   return tags && tags.length ? h("div", { class: "tags-inline" }, tags.map(tagBadge)) : null;
 }
 
-/** Toggle chip for a tag (used by Log and the History filter). */
+/** "with Bob", or null when the workout has no partner. */
+export function partnerBadge(partner) {
+  return partner ? h("span", { class: "badge partner", text: `with ${partner.name}` }) : null;
+}
+
+/** Toggle chip for a tag (used by the active workout and the History filter). */
 export function tagToggle(tag, on, onclick) {
   return h("button", {
     type: "button",
@@ -213,6 +248,14 @@ const ICONS = {
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   play: '<rect x="3" y="5" width="18" height="14" rx="4"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/>',
   note: '<path d="M14 4v10.5a3.5 3.5 0 1 1-3.5-3.5H12"/><path d="M14 4c.5 2.5 2.5 4 5 4"/>',
+  back: '<path d="M15 6l-6 6 6 6"/>',
+  next: '<path d="M9 6l6 6-6 6"/>',
+  down: '<path d="M6 9l6 6 6-6"/>',
+  up: '<path d="M6 15l6-6 6 6"/>',
+  check: '<path d="M5 12l5 5 9-10"/>',
+  repeat: '<path d="M4 12a8 8 0 1 0 3-6.2"/><path d="M4 4v5h5"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   photo: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-8 8"/>',
 };
 

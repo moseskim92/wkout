@@ -1,31 +1,36 @@
 // Storage layer entry point.
 //
 // createStore() returns a SupabaseStore when config.js has a URL and key, otherwise
-// a LocalStore backed by localStorage. Both implement the same async interface and
+// a LocalStore backed by localStorage. Opening the app with ?local=1 forces LocalStore
+// for that browser tab (?local=0 undoes it). Both implement the same async interface and
 // return the same shapes, so the UI never knows which one it is talking to.
 //
 // Shapes
 //   User      { id, name, created_at }
-//   Exercise  { id, name, equipment, muscle_group, muscles: string[], created_by, created_at }
-//             (muscles = body-map regions, see MUSCLES in exercises-seed.js)
-//   Set       { id, workout_id, exercise_id, set_order, reps, weight_lb, notes, created_at,
-//               exercise: Exercise }
-//   Workout   { id, user_id, date: "YYYY-MM-DD", notes, tags: string[] (see WORKOUT_TAGS), created_at,
-//               user: { id, name }, sets: Set[] (sorted by set_order) }
+//   Exercise  { id, name, equipment, muscle_group, muscles: string[], kind, created_by, created_at }
+//             (muscles = body-map regions, see MUSCLES in exercises-seed.js;
+//              kind = "strength" | "cardio")
+//   Set       { id, workout_id, exercise_id, set_order, reps, weight_lb, duration_sec, distance_mi,
+//               notes, created_at, exercise: Exercise }
+//             (duration_sec / distance_mi are null for strength; reps / weight_lb are 0 for cardio)
+//   Workout   { id, user_id, date: "YYYY-MM-DD", notes, tags: string[] (see WORKOUT_TAGS), partner_id, created_at,
+//               user: { id, name }, partner: { id, name } | null, sets: Set[] (sorted by set_order) }
 //   Session   { date, workout_id, sets: Set[] }   (one workout's sets for one exercise)
 //
 // Interface (every method returns a Promise)
 //   mode                                         "local" | "supabase"
+//   checkSchema()                                -> { ok: boolean } (false: schema.sql must be re-run)
 //   getUsers()                                   -> User[] sorted by name
 //   createUser(name)                             -> User
 //   getExercises()                               -> Exercise[] sorted by name, equipment
-//   createExercise({name, equipment, muscle_group, muscles, created_by}) -> Exercise
+//   createExercise({name, equipment, muscle_group, muscles, kind, created_by}) -> Exercise
 //   getWorkouts({userId?, limit?})               -> Workout[] newest first
 //   getWorkoutByDate(userId, date)               -> Workout | null
-//   createWorkout({user_id, date, notes, tags})  -> Workout
-//   updateWorkout(id, patch)                     -> Workout (without sets); patch: {notes?, date?, tags?}
+//   createWorkout({user_id, date, notes, tags, partner_id}) -> Workout
+//   updateWorkout(id, patch)                     -> Workout (without user and sets);
+//                                                   patch: {notes?, date?, tags?, partner_id?}
 //   deleteWorkout(id)                            -> void (sets cascade)
-//   addSet({workout_id, exercise_id, set_order, reps, weight_lb, notes}) -> Set
+//   addSet({workout_id, exercise_id, set_order, reps, weight_lb, duration_sec, distance_mi, notes}) -> Set
 //   updateSet(id, patch)                         -> Set
 //   deleteSet(id)                                -> void
 //   getLastSetsForExercise(userId, exerciseId, beforeDate) -> Session | null
@@ -59,8 +64,22 @@ export function hasSupabaseConfig() {
   return Boolean(String(SUPABASE_URL || "").trim() && String(SUPABASE_ANON_KEY || "").trim());
 }
 
+const LOCAL_FLAG = "workout-tracker:force-local";
+
+/** ?local=1 forces local mode for this browser tab, even with config.js filled in. */
+export function isLocalForced() {
+  try {
+    const param = new URLSearchParams(globalThis.location?.search || "").get("local");
+    if (param === "1") sessionStorage.setItem(LOCAL_FLAG, "1");
+    else if (param === "0") sessionStorage.removeItem(LOCAL_FLAG);
+    return param === "1" || sessionStorage.getItem(LOCAL_FLAG) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export async function createStore() {
-  if (hasSupabaseConfig()) {
+  if (hasSupabaseConfig() && !isLocalForced()) {
     const { SupabaseStore } = await import("./store-supabase.js");
     return new SupabaseStore(SUPABASE_URL.trim(), SUPABASE_ANON_KEY.trim());
   }
@@ -77,6 +96,8 @@ export function normalizeSet(s) {
     set_order: Number(s.set_order) || 0,
     reps: Number(s.reps) || 0,
     weight_lb: Number(s.weight_lb) || 0,
+    duration_sec: s.duration_sec == null ? null : Number(s.duration_sec),
+    distance_mi: s.distance_mi == null ? null : Number(s.distance_mi),
   };
 }
 
@@ -84,7 +105,7 @@ export function normalizeWorkout(w) {
   if (!w) return w;
   const sets = Array.isArray(w.sets) ? w.sets.map(normalizeSet) : [];
   sets.sort(bySetOrder);
-  return { ...w, tags: cleanTags(w.tags), sets };
+  return { ...w, tags: cleanTags(w.tags), partner_id: w.partner_id || null, partner: w.partner || null, sets };
 }
 
 export function bySetOrder(a, b) {

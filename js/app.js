@@ -1,15 +1,26 @@
 // App shell: boot, "who are you?" screen, tab routing, refetch on focus.
 
-import { createStore } from "./store.js";
-import { h, showError, toast } from "./ui.js";
-import * as logView from "./views/log.js";
+import { createStore, isLocalForced } from "./store.js";
+import { h, showError, toast, todayISO } from "./ui.js";
+import * as todayView from "./views/today.js";
 import * as historyView from "./views/history.js";
 import * as progressView from "./views/progress.js";
-import * as feedView from "./views/feed.js";
+import * as friendsView from "./views/friends.js";
+import * as workoutView from "./views/workout.js";
+import * as copyPickView from "./views/copy-pick.js";
+import * as copyReviewView from "./views/copy-review.js";
 
-const ME_KEY = "workout-tracker:me";
-const TAB_KEY = "workout-tracker:tab";
-const VIEWS = { log: logView, history: historyView, progress: progressView, feed: feedView };
+// Forced local mode (?local=1) keeps its own user and tab, so it can't disturb the real ones.
+const SUFFIX = isLocalForced() ? ":local" : "";
+const ME_KEY = `workout-tracker:me${SUFFIX}`;
+const TAB_KEY = `workout-tracker:tab${SUFFIX}`;
+const OPEN_KEY = "workout-tracker:open-workout"; // sessionStorage: reopen the workout after a reload
+const TABS = { today: todayView, history: historyView, progress: progressView, friends: friendsView };
+// Full screens opened from a tab. They hide the tab bar and bring their own header.
+const SCREENS = { workout: workoutView, copy: copyPickView, review: copyReviewView };
+const VIEWS = { ...TABS, ...SCREENS };
+// Tab names saved by older versions.
+const OLD_TABS = { log: "today", feed: "friends" };
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,8 +28,10 @@ const state = {
   me: null,
   users: [],
   exercises: [],
-  tab: "log",
-  logDate: null, // set by the Log view (defaults to today)
+  tab: "today", // the selected tab
+  view: "today", // what is on screen: a tab, or one of SCREENS
+  logDate: null, // the day the active workout shows (defaults to today)
+  review: null, // the copy being reviewed (see views/copy-review.js)
   progressUserId: null,
   progressExerciseId: null,
 };
@@ -72,6 +85,8 @@ async function boot() {
   }
   $("mode-badge").hidden = store.mode !== "local";
 
+  if (await schemaIsOutdated()) return showSchemaBlocker();
+
   $("switch-user").addEventListener("click", () => showWhoScreen());
   for (const btn of document.querySelectorAll("#tabbar [data-tab]")) {
     btn.addEventListener("click", () => go(btn.dataset.tab));
@@ -94,14 +109,59 @@ async function boot() {
   const savedId = lsGet(ME_KEY);
   const me = state.users.find((u) => u.id === savedId);
   const savedTab = lsGet(TAB_KEY);
-  if (savedTab && VIEWS[savedTab]) state.tab = savedTab;
-  if (me) enterApp(me);
+  const tab = OLD_TABS[savedTab] || savedTab;
+  if (TABS[tab]) state.tab = tab;
+  if (me) enterApp(me, readOpenWorkout());
   else showWhoScreen();
+}
+
+/** The date of the workout that was open before a reload (only if that was earlier today). */
+function readOpenWorkout() {
+  try {
+    const open = JSON.parse(sessionStorage.getItem(OPEN_KEY));
+    return open && open.savedOn === todayISO() ? open.date : null;
+  } catch {
+    return null;
+  }
+}
+function saveOpenWorkout() {
+  try {
+    if (state.view === "workout") {
+      sessionStorage.setItem(OPEN_KEY, JSON.stringify({ date: state.logDate || todayISO(), savedOn: todayISO() }));
+    } else sessionStorage.removeItem(OPEN_KEY);
+  } catch {
+    /* storage unavailable: a reload just lands on the tab */
+  }
+}
+
+async function schemaIsOutdated() {
+  try {
+    return !(await store.checkSchema()).ok;
+  } catch {
+    return false; // can't tell (offline?): the normal error handling takes it from here
+  }
+}
+
+function showSchemaBlocker() {
+  $("who").hidden = false;
+  $("who").replaceChildren(
+    h("h2", { text: "Database update needed" }),
+    h("p", { text: "This version of the app needs new columns in the database. Nothing is lost, and it takes a minute:" }),
+    h(
+      "ol",
+      { class: "blocker-steps" },
+      h("li", {}, "Open your project in Supabase and go to ", h("strong", { text: "SQL Editor" }), " → ", h("strong", { text: "New query" }), "."),
+      h("li", {}, "Paste the whole ", h("strong", { text: "schema.sql" }), " file from this app and click ", h("strong", { text: "Run" }), ". It is safe to run again."),
+      h("li", {}, "Come back here and reload."),
+    ),
+    h("button", { type: "button", class: "btn primary block", text: "I ran it, reload", onclick: () => location.reload() }),
+  );
 }
 
 // ---- who are you? -------------------------------------------------------------------------
 
 async function showWhoScreen() {
+  setScreenMode(false);
   $("app").hidden = true;
   $("tabbar").hidden = true;
   $("switch-user").hidden = true;
@@ -176,10 +236,11 @@ async function showWhoScreen() {
   }
 }
 
-function enterApp(user) {
+function enterApp(user, openWorkoutDate = null) {
   state.me = user;
   state.progressUserId = user.id;
   state.progressExerciseId = null;
+  state.review = null;
   lsSet(ME_KEY, user.id);
   $("who").hidden = true;
   $("app").hidden = false;
@@ -187,29 +248,47 @@ function enterApp(user) {
   const sw = $("switch-user");
   sw.hidden = false;
   sw.querySelector(".who-name").textContent = user.name;
-  go(state.tab);
+  if (openWorkoutDate) go("workout", { date: openWorkoutDate });
+  else go(state.tab);
 }
 
-// ---- tabs ---------------------------------------------------------------------------------
+// ---- tabs and screens ---------------------------------------------------------------------------------
 
-function go(tab, opts = {}) {
-  if (!VIEWS[tab]) tab = "log";
+/**
+ * Show a tab ("today", "history", ...) or a full screen:
+ *   go("workout", { date })                the active workout for a day
+ *   go("copy")                             pick a workout to copy
+ *   go("review", { workout, back })        review one before copying it (back = "copy" or a tab)
+ */
+function go(view, opts = {}) {
+  if (!VIEWS[view]) view = "today";
   if (opts.date) state.logDate = opts.date;
+  if (view === "review" && opts.workout) state.review = { workout: opts.workout, back: opts.back || state.tab };
   if (opts.userId) {
     state.progressUserId = opts.userId;
     state.progressExerciseId = opts.exerciseId || null;
   }
-  const changed = tab !== state.tab;
-  state.tab = tab;
-  lsSet(TAB_KEY, tab);
+  const changed = view !== state.view;
+  state.view = view;
+  if (TABS[view]) {
+    state.tab = view;
+    lsSet(TAB_KEY, view);
+  }
+  setScreenMode(!TABS[view]);
+  saveOpenWorkout();
   for (const btn of document.querySelectorAll("#tabbar [data-tab]")) {
-    const on = btn.dataset.tab === tab;
+    const on = btn.dataset.tab === state.tab;
     btn.classList.toggle("active", on);
     if (on) btn.setAttribute("aria-current", "page");
     else btn.removeAttribute("aria-current");
   }
-  renderView({ keepFrame: !changed && $("view").dataset.tab === tab });
-  if (changed) window.scrollTo(0, 0);
+  renderView({ keepFrame: !changed && $("view").dataset.view === view });
+  if (changed || opts.date) window.scrollTo(0, 0);
+}
+
+/** Full screens replace the top bar and the tab bar with their own header. */
+function setScreenMode(on) {
+  document.body.classList.toggle("full-screen", on);
 }
 
 async function renderView({ keepFrame = false } = {}) {
@@ -217,13 +296,13 @@ async function renderView({ keepFrame = false } = {}) {
   const seq = ++renderSeq;
   const alive = () => seq === renderSeq;
   const root = $("view");
-  if (!keepFrame || root.dataset.tab !== state.tab) {
+  if (!keepFrame || root.dataset.view !== state.view) {
     root.replaceChildren(h("p", { class: "loading", text: "Loading…" }));
   }
-  root.dataset.tab = state.tab;
+  root.dataset.view = state.view;
   root.classList.add("is-loading");
   try {
-    await VIEWS[state.tab].render(root, { ...ctx, alive, store });
+    await VIEWS[state.view].render(root, { ...ctx, alive, store });
   } catch (err) {
     if (!alive()) return;
     showError(err);
@@ -233,6 +312,7 @@ async function renderView({ keepFrame = false } = {}) {
         { class: "empty" },
         h("p", { text: "Couldn't load this view." }),
         h("button", { type: "button", class: "btn", text: "Try again", onclick: () => renderView() }),
+        SCREENS[state.view] ? h("button", { type: "button", class: "btn", text: "Back", onclick: () => go(state.tab) }) : null,
       ),
     );
   } finally {

@@ -1,10 +1,96 @@
 // Progress view: per-exercise chart (top-set weight + estimated 1RM per session),
-// stats row, and a data table twin. A user switcher lets you look at a friend's
+// stats row, and a data table twin. Cardio activities chart distance and minutes instead. A user switcher lets you look at a friend's
 // progress (read-only).
 
+import { cardioSeries, cardioSummary, fmtCardio, fmtDistance, fmtDuration, isCardio } from "../cardio.js";
 import { renderLineChart } from "../chart.js";
 import { exerciseSummary, sessionSeries } from "../stats.js";
 import { cap, equipBadge, exerciseNameButton, fmtDate, fmtSet, fmtWeight, h } from "../ui.js";
+
+function tile(label, value, sub) {
+  return h(
+    "div",
+    { class: "stat" },
+    h("span", { class: "stat-label", text: label }),
+    h("span", { class: "stat-value", text: value }),
+    sub ? h("span", { class: "stat-sub muted", text: sub }) : null,
+  );
+}
+
+const minutes = (sec) => Math.round(sec / 6) / 10;
+
+/** Stats, distance chart, minutes chart and table for one cardio activity. */
+function cardioProgress(history, exercise, viewed) {
+  const series = cardioSeries(history);
+  const sum = cardioSummary(history);
+  const stats = h(
+    "div",
+    { class: "stats" },
+    tile("Longest distance", sum.longestDistance ? `${fmtDistance(sum.longestDistance)} mi` : "–", "in one session"),
+    tile("Longest time", sum.longestTime ? fmtDuration(sum.longestTime) : "–", "in one session"),
+    tile("Best pace", sum.bestPace ? `${fmtDuration(sum.bestPace)}/mi` : "–", "single entry"),
+    tile("Sessions", String(sum.sessions), sum.lastDate ? `last ${fmtDate(sum.lastDate)}` : null),
+  );
+
+  const chartCard = (what, key, name, color, rows, format) => {
+    const box = h("div", { class: "chart-box" });
+    // Drawn once the box is on the page, because the chart needs its width.
+    box.drawChart = () =>
+      renderLineChart(box, {
+        rows,
+        series: [{ key, name, color }],
+        format,
+        label: `${cap(viewed.name)}'s ${exercise.name} (${exercise.equipment}) ${what}: ${rows.length} sessions, latest ${format(rows.at(-1)[key])}.`,
+      });
+    return h(
+      "section",
+      { class: "card" },
+      h("div", { class: "chart-title" }, exerciseNameButton(exercise), equipBadge(exercise.equipment), h("span", { class: "muted small", text: ` · ${what}` })),
+      box,
+      rows.length === 1 ? h("p", { class: "muted small", text: "Only one session so far. Log it again to see a trend." }) : null,
+    );
+  };
+  const rows = series.map((r) => ({ date: r.date, miles: r.distance_mi, minutes: minutes(r.duration_sec), detail: r.sets.map(fmtCardio).join(", ") }));
+  const withMiles = rows.filter((r) => r.miles > 0);
+
+  const table = h(
+    "details",
+    { class: "card table-twin" },
+    h("summary", { text: "Show data table" }),
+    h(
+      "div",
+      { class: "table-scroll" },
+      h(
+        "table",
+        {},
+        h("thead", {}, h("tr", {}, h("th", { text: "Date" }), h("th", { text: "Time" }), h("th", { text: "Miles" }), h("th", { text: "Entries" }))),
+        h(
+          "tbody",
+          {},
+          [...series].reverse().map((r) =>
+            h(
+              "tr",
+              {},
+              h("td", { text: fmtDate(r.date) }),
+              h("td", { class: "num", text: fmtDuration(r.duration_sec) }),
+              h("td", { class: "num", text: r.distance_mi ? fmtDistance(r.distance_mi) : "–" }),
+              h("td", { class: "small", text: r.sets.map((s) => fmtCardio(s) + (s.notes ? ` (${s.notes})` : "")).join(", ") }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  return [
+    stats,
+    withMiles.length
+      ? chartCard("miles per session", "miles", "Distance", "--series-1", withMiles, (v) => `${fmtDistance(v)} mi`)
+      : h("p", { class: "muted small", text: "Add a distance to your entries to chart miles too." }),
+    rows.length ? chartCard("minutes per session", "minutes", "Time", "--series-2", rows, (v) => `${v} min`) : null,
+    table,
+  ].filter(Boolean);
+}
 
 export async function render(root, ctx) {
   const { store, state } = ctx;
@@ -70,7 +156,7 @@ export async function render(root, ctx) {
   const header = h(
     "div",
     { class: "row between wrap gap-sm" },
-    h("h2", { text: "Progress" }),
+    h("h2", { class: "page-title", text: "Progress" }),
     viewed.id !== state.me.id ? h("span", { class: "badge neutral", text: `Viewing ${viewed.name} · read-only` }) : null,
   );
 
@@ -87,13 +173,17 @@ export async function render(root, ctx) {
   }
 
   const exercise = logged.get(exId).exercise;
+  if (isCardio(exercise)) {
+    root.replaceChildren(header, controls, ...cardioProgress(history, exercise, viewed));
+    root.querySelectorAll(".chart-box").forEach((box) => box.drawChart());
+    return;
+  }
+
   const series = sessionSeries(history);
   const summary = exerciseSummary(history);
   const bodyweightOnly = series.length > 0 && series.every((r) => r.topWeight === 0);
 
   // ---- stats row ----
-  const tile = (label, value, sub) =>
-    h("div", { class: "stat" }, h("span", { class: "stat-label", text: label }), h("span", { class: "stat-value", text: value }), sub ? h("span", { class: "stat-sub muted", text: sub }) : null);
   const stats = h(
     "div",
     { class: "stats" },

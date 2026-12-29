@@ -14,10 +14,16 @@ import {
 } from "./store.js";
 
 // One request loads a workout with its owner and its sets (each joined to its exercise).
-const WORKOUT_SELECT = "*, user:users(id, name), sets(*, exercise:exercises(*))";
+// workouts points at users twice (owner and partner), so each join names its foreign key.
+const PARTNER = "partner:users!workouts_partner_id_fkey(id, name)";
+const WORKOUT_SELECT = `*, user:users!workouts_user_id_fkey(id, name), ${PARTNER}, sets(*, exercise:exercises(*))`;
 const SET_SELECT = "*, exercise:exercises(*)";
 // For per-exercise history: sets joined (inner) to their workout so we can filter by user/date.
 const SET_HISTORY_SELECT = "*, exercise:exercises(*), workout:workouts!inner(id, date, user_id)";
+
+// Errors that mean "the database is older than this app": missing table, column or
+// relationship, as reported by Postgres (42...) or by the API's schema cache (PGRST...).
+const OUTDATED_CODES = new Set(["42P01", "42703", "PGRST200", "PGRST204", "PGRST205"]);
 
 function friendlyError(error) {
   const msg = error?.message || String(error);
@@ -58,6 +64,16 @@ export class SupabaseStore {
     });
   }
 
+  /** Cheap look at the newest columns, so an old database is caught before it breaks a view. */
+  async checkSchema() {
+    const results = await Promise.all([
+      this.db.from("exercises").select("kind").limit(1),
+      this.db.from("workouts").select(`partner_id, ${PARTNER}`).limit(1),
+      this.db.from("sets").select("duration_sec, distance_mi").limit(1),
+    ]);
+    return { ok: !results.some(({ error }) => error && OUTDATED_CODES.has(error.code)) };
+  }
+
   // ---- users -------------------------------------------------------------------------
 
   async getUsers() {
@@ -83,13 +99,13 @@ export class SupabaseStore {
     return (rows || []).map((e) => ({ ...e, muscles: Array.isArray(e.muscles) ? e.muscles : [] }));
   }
 
-  async createExercise({ name, equipment, muscle_group, muscles = [], created_by = null }) {
+  async createExercise({ name, equipment, muscle_group, muscles = [], kind = "strength", created_by = null }) {
     const clean = String(name || "").trim();
     if (!clean) throw new Error("Exercise name can't be empty.");
     return unwrap(
       await this.db
         .from("exercises")
-        .insert({ name: clean, equipment, muscle_group, muscles: cleanMuscles(muscles), created_by })
+        .insert({ name: clean, equipment, muscle_group, muscles: cleanMuscles(muscles), kind, created_by })
         .select()
         .single(),
     );
@@ -122,11 +138,11 @@ export class SupabaseStore {
     return row ? normalizeWorkout(row) : null;
   }
 
-  async createWorkout({ user_id, date, notes = null, tags = [] }) {
+  async createWorkout({ user_id, date, notes = null, tags = [], partner_id = null }) {
     const row = unwrap(
       await this.db
         .from("workouts")
-        .insert({ user_id, date, notes, tags: cleanTags(tags) })
+        .insert({ user_id, date, notes, tags: cleanTags(tags), partner_id })
         .select(WORKOUT_SELECT)
         .single(),
     );
@@ -138,7 +154,10 @@ export class SupabaseStore {
     if (patch.notes !== undefined) clean.notes = patch.notes;
     if (patch.date !== undefined) clean.date = patch.date;
     if (patch.tags !== undefined) clean.tags = cleanTags(patch.tags);
-    const row = unwrap(await this.db.from("workouts").update(clean).eq("id", id).select().single());
+    if (patch.partner_id !== undefined) clean.partner_id = patch.partner_id;
+    const row = unwrap(
+      await this.db.from("workouts").update(clean).eq("id", id).select(`*, ${PARTNER}`).single(),
+    );
     return { ...row, tags: cleanTags(row.tags) };
   }
 
@@ -148,11 +167,11 @@ export class SupabaseStore {
 
   // ---- sets --------------------------------------------------------------------------
 
-  async addSet({ workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, notes = null }) {
+  async addSet({ workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, duration_sec = null, distance_mi = null, notes = null }) {
     const row = unwrap(
       await this.db
         .from("sets")
-        .insert({ workout_id, exercise_id, set_order, reps, weight_lb, notes })
+        .insert({ workout_id, exercise_id, set_order, reps, weight_lb, duration_sec, distance_mi, notes })
         .select(SET_SELECT)
         .single(),
     );
@@ -161,7 +180,7 @@ export class SupabaseStore {
 
   async updateSet(id, patch) {
     const clean = {};
-    for (const k of ["reps", "weight_lb", "set_order", "notes", "exercise_id"]) {
+    for (const k of ["reps", "weight_lb", "duration_sec", "distance_mi", "set_order", "notes", "exercise_id"]) {
       if (patch[k] !== undefined) clean[k] = patch[k];
     }
     const row = unwrap(await this.db.from("sets").update(clean).eq("id", id).select(SET_SELECT).single());

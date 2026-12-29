@@ -1,7 +1,7 @@
 // Default exercise catalog.
 // Used to seed LocalStore, and mirrored by the INSERT block at the bottom of schema.sql.
 // If you change this list, update schema.sql too (same name + equipment pairs, and the
-// `muscles` array = `primary`).
+// `muscles` array = `primary`). Entries without a `kind` are strength exercises.
 //
 // The same movement on different equipment is a separate exercise on purpose, so
 // "Bench Press / barbell" and "Bench Press / smith" track progress independently.
@@ -20,6 +20,9 @@ export const EQUIPMENT = [
   "band",
   "other",
 ];
+
+/** Equipment choices for cardio activities (exercises.kind = "cardio"). */
+export const CARDIO_EQUIPMENT = ["treadmill", "outdoor", "stationary", "pool", "machine", "other"];
 
 export const MUSCLE_GROUPS = ["chest", "back", "shoulders", "legs", "arms", "core", "other"];
 
@@ -126,4 +129,19 @@ export const EXERCISE_SEED = [
 
   // Kettlebell
   { name: "Kettlebell Swing", equipment: "kettlebell", muscle_group: "legs", primary: ["glutes", "hamstrings"], secondary: ["lower back", "shoulders", "quads", "abs"] },
+
+  // Cardio (logged as time and distance instead of weight and reps)
+  { name: "Run", equipment: "treadmill", muscle_group: "other", kind: "cardio", primary: ["quads", "hamstrings", "calves"], secondary: ["glutes", "abs"] },
+  { name: "Run", equipment: "outdoor", muscle_group: "other", kind: "cardio", primary: ["quads", "hamstrings", "calves"], secondary: ["glutes", "abs"] },
+  { name: "Walk", equipment: "treadmill", muscle_group: "other", kind: "cardio", primary: ["calves", "quads"], secondary: ["hamstrings", "glutes"] },
+  { name: "Walk", equipment: "outdoor", muscle_group: "other", kind: "cardio", primary: ["calves", "quads"], secondary: ["hamstrings", "glutes"] },
+  { name: "Incline Walk", equipment: "treadmill", muscle_group: "other", kind: "cardio", primary: ["glutes", "calves", "hamstrings"], secondary: ["quads", "lower back"] },
+  { name: "Cycling", equipment: "outdoor", muscle_group: "other", kind: "cardio", primary: ["quads", "glutes"], secondary: ["hamstrings", "calves"] },
+  { name: "Cycling", equipment: "stationary", muscle_group: "other", kind: "cardio", primary: ["quads", "glutes"], secondary: ["hamstrings", "calves"] },
+  { name: "Elliptical", equipment: "machine", muscle_group: "other", kind: "cardio", primary: ["quads", "glutes"], secondary: ["hamstrings", "calves"] },
+  { name: "Stair Climber", equipment: "machine", muscle_group: "other", kind: "cardio", primary: ["glutes", "quads", "calves"], secondary: ["hamstrings"] },
+  { name: "Rowing", equipment: "machine", muscle_group: "other", kind: "cardio", primary: ["middle back", "lats", "quads"], secondary: ["hamstrings", "biceps", "glutes"] },
+  { name: "Swim", equipment: "pool", muscle_group: "other", kind: "cardio", primary: ["lats", "shoulders"], secondary: ["triceps", "chest", "abs"] },
+  { name: "Hike", equipment: "outdoor", muscle_group: "other", kind: "cardio", primary: ["quads", "glutes", "calves"], secondary: ["hamstrings"] },
+  { name: "Jump Rope", equipment: "other", muscle_group: "other", kind: "cardio", primary: ["calves"], secondary: ["shoulders", "forearms", "quads"] },
 ];

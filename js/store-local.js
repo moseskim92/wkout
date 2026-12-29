@@ -1,9 +1,16 @@
 // LocalStore: the store interface on top of localStorage (see store.js for the contract).
-// Used automatically when config.js has no Supabase settings. Data stays on this device.
+// Used when config.js has no Supabase settings, or when the app is opened with ?local=1. Data stays on this device.
 
-import { EXERCISE_SEED } from "./exercises-seed.js";
-import { seedMuscles } from "./exercises-seed.js";
-import { byDateDesc, bySetOrder, cleanMuscles, cleanTags, groupSetsIntoSessions, normalizeWorkout } from "./store.js";
+import { EXERCISE_SEED, exerciseKey, seedMuscles } from "./exercises-seed.js";
+import {
+  byDateDesc,
+  bySetOrder,
+  cleanMuscles,
+  cleanTags,
+  groupSetsIntoSessions,
+  normalizeSet,
+  normalizeWorkout,
+} from "./store.js";
 
 const KEY = "workout-tracker:db:v1";
 
@@ -31,6 +38,7 @@ function seedRow(e, ts) {
     equipment: e.equipment,
     muscle_group: e.muscle_group,
     muscles: [...e.primary],
+    kind: e.kind || "strength",
     created_by: null,
     created_at: ts,
   };
@@ -38,7 +46,8 @@ function seedRow(e, ts) {
 
 /**
  * Bring data saved by an older version up to the current shape, in place.
- * Additive only: exercises gain `muscles`, workouts gain `tags`. Returns true if changed.
+ * Additive only: exercises gain `muscles` and `kind`, workouts gain `tags`, and starter
+ * exercises that didn't exist yet (the cardio ones) are added. Returns true if changed.
  */
 function migrate(db) {
   let changed = false;
@@ -47,6 +56,17 @@ function migrate(db) {
       ex.muscles = ex.created_by ? [] : seedMuscles(ex.name, ex.equipment);
       changed = true;
     }
+    if (!ex.kind) {
+      ex.kind = "strength";
+      changed = true;
+    }
+  }
+  const have = new Set((db.exercises || []).map(exerciseKey));
+  const missing = EXERCISE_SEED.filter((e) => !have.has(exerciseKey(e)));
+  if (missing.length) {
+    const ts = now();
+    db.exercises = [...(db.exercises || []), ...missing.map((e) => seedRow(e, ts))];
+    changed = true;
   }
   for (const w of db.workouts || []) {
     if (!Array.isArray(w.tags)) {
@@ -61,6 +81,10 @@ export class LocalStore {
   constructor(storage = globalThis.localStorage) {
     this.storage = storage;
     this.mode = "local";
+  }
+
+  async checkSchema() {
+    return { ok: true }; // _load() migrates older data by itself
   }
 
   // ---- persistence -------------------------------------------------------------------
@@ -104,7 +128,12 @@ export class LocalStore {
       .filter((s) => s.workout_id === w.id)
       .map((s) => ({ ...s, exercise: exercises.get(s.exercise_id) || null }))
       .sort(bySetOrder);
-    return normalizeWorkout(clone({ ...w, user: u ? { id: u.id, name: u.name } : null, sets }));
+    return normalizeWorkout(clone({ ...w, user: u ? { id: u.id, name: u.name } : null, partner: this._partner(db, w), sets }));
+  }
+
+  _partner(db, w) {
+    const p = w.partner_id ? db.users.find((u) => u.id === w.partner_id) : null;
+    return p ? { id: p.id, name: p.name } : null;
   }
 
   // ---- users -------------------------------------------------------------------------
@@ -136,7 +165,7 @@ export class LocalStore {
     );
   }
 
-  async createExercise({ name, equipment, muscle_group, muscles = [], created_by = null }) {
+  async createExercise({ name, equipment, muscle_group, muscles = [], kind = "strength", created_by = null }) {
     const clean = String(name || "").trim();
     if (!clean) throw new Error("Exercise name can't be empty.");
     const db = this._load();
@@ -149,6 +178,7 @@ export class LocalStore {
       equipment,
       muscle_group,
       muscles: cleanMuscles(muscles),
+      kind,
       created_by,
       created_at: now(),
     };
@@ -172,13 +202,13 @@ export class LocalStore {
     return w ? this._joinWorkout(db, w) : null;
   }
 
-  async createWorkout({ user_id, date, notes = null, tags = [] }) {
+  async createWorkout({ user_id, date, notes = null, tags = [], partner_id = null }) {
     const db = this._load();
     if (!db.users.some((u) => u.id === user_id)) throw new Error("Unknown user.");
     if (db.workouts.some((w) => w.user_id === user_id && w.date === date)) {
       throw new Error("A workout already exists for that date.");
     }
-    const w = { id: uuid(), user_id, date, notes, tags: cleanTags(tags), created_at: now() };
+    const w = { id: uuid(), user_id, date, notes, tags: cleanTags(tags), partner_id, created_at: now() };
     db.workouts.push(w);
     this._save(db);
     return this._joinWorkout(db, w);
@@ -188,12 +218,13 @@ export class LocalStore {
     const db = this._load();
     const w = db.workouts.find((x) => x.id === id);
     if (!w) throw new Error("Workout not found.");
-    const { notes, date, tags } = patch;
+    const { notes, date, tags, partner_id } = patch;
     if (notes !== undefined) w.notes = notes;
     if (date !== undefined) w.date = date;
     if (tags !== undefined) w.tags = cleanTags(tags);
+    if (partner_id !== undefined) w.partner_id = partner_id;
     this._save(db);
-    return clone(w);
+    return clone({ ...w, partner_id: w.partner_id || null, partner: this._partner(db, w) });
   }
 
   async deleteWorkout(id) {
@@ -205,7 +236,7 @@ export class LocalStore {
 
   // ---- sets --------------------------------------------------------------------------
 
-  async addSet({ workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, notes = null }) {
+  async addSet({ workout_id, exercise_id, set_order, reps = 0, weight_lb = 0, duration_sec = null, distance_mi = null, notes = null }) {
     const db = this._load();
     if (!db.workouts.some((w) => w.id === workout_id)) throw new Error("Workout not found.");
     const ex = db.exercises.find((e) => e.id === exercise_id);
@@ -217,24 +248,26 @@ export class LocalStore {
       set_order: Number(set_order) || 0,
       reps: Number(reps) || 0,
       weight_lb: Number(weight_lb) || 0,
+      duration_sec,
+      distance_mi,
       notes,
       created_at: now(),
     };
     db.sets.push(s);
     this._save(db);
-    return clone({ ...s, exercise: ex });
+    return normalizeSet(clone({ ...s, exercise: ex }));
   }
 
   async updateSet(id, patch) {
     const db = this._load();
     const s = db.sets.find((x) => x.id === id);
     if (!s) throw new Error("Set not found.");
-    for (const k of ["reps", "weight_lb", "set_order", "notes", "exercise_id"]) {
+    for (const k of ["reps", "weight_lb", "duration_sec", "distance_mi", "set_order", "notes", "exercise_id"]) {
       if (patch[k] !== undefined) s[k] = patch[k];
     }
     this._save(db);
     const ex = db.exercises.find((e) => e.id === s.exercise_id) || null;
-    return clone({ ...s, exercise: ex });
+    return normalizeSet(clone({ ...s, exercise: ex }));
   }
 
   async deleteSet(id) {
